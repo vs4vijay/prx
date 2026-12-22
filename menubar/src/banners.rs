@@ -68,8 +68,31 @@ pub struct Banner {
     pub body: String,
     /// Sound name from the tier table, when the tier sets one.
     pub sound: Option<String>,
-    /// GitHub web URL for click-through (used by terminal-notifier only).
+    /// GitHub web URL for click-through.
     pub url: Option<String>,
+    /// The PRX window page a click opens instead of `url` (a failed review
+    /// opens its PR's details page, where the reason is; the burst
+    /// aggregate opens History). Honoured when PRX.app posts the banner
+    /// itself ([`crate::notify_center`]); the terminal-notifier fallback
+    /// can only open `url`.
+    pub page: Option<String>,
+}
+
+/// Banner length of a failure reason: the core's own cap for banners (the
+/// stored reason is longer, `prx::failure::FAILURE_MAX_CHARS`).
+const FAILURE_REASON_CHARS: usize = prx::failure::BANNER_MAX_CHARS;
+
+/// The body of a failed review's banner: the daemon's reason on one line,
+/// cut on a character boundary, or a pointer to PRX when an older daemon
+/// recorded none.
+pub fn failure_summary(reason: Option<&str>) -> String {
+    match reason.map(str::trim).filter(|reason| !reason.is_empty()) {
+        Some(reason) => format!(
+            "Review failed: {}",
+            crate::model::truncate_summary(reason, FAILURE_REASON_CHARS)
+        ),
+        None => "Review failed. Open PRX for details.".to_string(),
+    }
 }
 
 /// The daemon's event → notification wiring (machine.rs), mirrored from the
@@ -140,9 +163,7 @@ fn event_summary(entry: &HistoryEntry) -> String {
             }
         },
         HistoryEntry::ReviewStarted { .. } => "Review started".to_string(),
-        HistoryEntry::ReviewFailed { .. } => {
-            "Review failed. The details are in PRX, under History.".to_string()
-        }
+        HistoryEntry::ReviewFailed { reason, .. } => failure_summary(reason.as_deref()),
         HistoryEntry::ReviewSkipped { reason, .. } => format!("Review skipped: {reason}"),
         HistoryEntry::PrMerged { .. } => "Merged".to_string(),
         HistoryEntry::PrClosed { .. } => "Closed".to_string(),
@@ -194,11 +215,16 @@ pub fn plan(entry: &HistoryEntry, config: &Config) -> Option<Banner> {
         return None;
     }
     let key = pr_key(entry);
+    // A failed review has nothing to read on GitHub: its click opens the
+    // PR's page in the PRX window, which shows why it failed.
+    let page = matches!(entry, HistoryEntry::ReviewFailed { .. })
+        .then(|| crate::settings::assets::pr_page(&key));
     Some(Banner {
         title: format!("PRX — {key}"),
         body: event_summary(entry),
         sound: behavior.sound.clone(),
         url: crate::actions::github_url(&key).ok(),
+        page,
         key,
     })
 }
@@ -206,8 +232,12 @@ pub fn plan(entry: &HistoryEntry, config: &Config) -> Option<Banner> {
 /// Delta detector over `GET /history` payloads (newest first). In-memory
 /// only: cold start marks the backlog seen without bannering it.
 pub struct BannerTracker {
-    /// Timestamp of the newest entry already decided; `None` until the
-    /// first poll.
+    /// Whether the first loaded history has been seen (its backlog is not
+    /// news). Kept apart from the watermark: on a fresh install the first
+    /// history is empty, and the first event after it is news.
+    primed: bool,
+    /// Timestamp of the newest entry already decided; `None` while no
+    /// history entry has been seen at all.
     watermark: Option<DateTime<Utc>>,
 }
 
@@ -219,18 +249,38 @@ impl Default for BannerTracker {
 
 impl BannerTracker {
     pub fn new() -> BannerTracker {
-        BannerTracker { watermark: None }
+        BannerTracker {
+            primed: false,
+            watermark: None,
+        }
+    }
+
+    /// Feed one poll whose history may not have loaded
+    /// ([`crate::poller::Snapshot::loaded_history`]). `None` (a failed
+    /// `GET /history`) changes nothing and raises nothing: it must not
+    /// prime the tracker as if there were no history, or the next good
+    /// poll's backlog would banner.
+    pub fn update_loaded(
+        &mut self,
+        history: Option<&[HistoryEntry]>,
+        config: &Config,
+    ) -> Vec<Banner> {
+        match history {
+            Some(history) => self.update(history, config),
+            None => Vec::new(),
+        }
     }
 
     /// Feed one poll's history (newest first, as `GET /history` returns) and
-    /// get the banners to raise. An empty slice (history fetch failed) never
-    /// moves the watermark backwards.
+    /// get the banners to raise. An empty slice never moves the watermark
+    /// backwards.
     pub fn update(&mut self, history: &[HistoryEntry], config: &Config) -> Vec<Banner> {
         let newest = history.first().map(HistoryEntry::ts);
-        let Some(seen) = self.watermark else {
+        if !self.primed {
             // Cold start: the backlog predates this shell run — mark it seen
             // silently (per-entry decisions logged as the live evidence) and
             // banner nothing.
+            self.primed = true;
             self.watermark = newest;
             let mut counts = [0usize; 3];
             for entry in history {
@@ -257,14 +307,16 @@ impl BannerTracker {
                     .unwrap_or_else(|| "; no history yet".to_string())
             );
             return Vec::new();
-        };
+        }
         // Advance first so a delivery failure below cannot re-fire the same
         // events on the next poll (at-most-once per process lifetime; the
-        // daemon re-banners anyway).
-        self.watermark = newest.or(Some(seen));
+        // daemon re-banners anyway). With no entry seen yet (`None`, a
+        // fresh install) every entry is newer.
+        let seen = self.watermark;
+        self.watermark = newest.max(seen);
         let fresh: Vec<HistoryEntry> = history
             .iter()
-            .filter(|entry| entry.ts() > seen)
+            .filter(|entry| Some(entry.ts()) > seen)
             .cloned()
             .collect();
         if fresh.is_empty() {
@@ -287,6 +339,10 @@ fn coalesce(banners: Vec<Banner>) -> Vec<Banner> {
             Some(group) => {
                 group.body.push_str(" · ");
                 group.body.push_str(&std::mem::take(&mut banner.body));
+                // A failure among the PR's events keeps its window target.
+                if group.page.is_none() {
+                    group.page = banner.page.take();
+                }
             }
             None => groups.push(banner),
         }
@@ -310,6 +366,8 @@ fn coalesce(banners: Vec<Banner>) -> Vec<Banner> {
         ),
         sound: None,
         url: None,
+        // No single PR to open: the events are listed under History.
+        page: Some("history".to_string()),
     });
     groups
 }
@@ -407,6 +465,22 @@ pub fn content_fingerprint(path: &Path) -> Option<u64> {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut hasher);
     Some(hasher.finish())
+}
+
+/// Raise one banner for something the user just did (a menu action that
+/// failed), unless notifications are switched off
+/// (`defaults.notifications.enabled`). Spawns like [`deliver`]: call it from
+/// the action's background thread, never the GUI thread.
+pub fn deliver_unless_disabled(banner: &Banner) {
+    let config = load_config_from(&paths::config_path());
+    if !config.defaults.notifications.enabled {
+        eprintln!(
+            "prx-menubar: banner not raised (defaults.notifications.enabled: false): {} — {}",
+            banner.title, banner.body
+        );
+        return;
+    }
+    deliver(std::slice::from_ref(banner), None);
 }
 
 /// Raise the banners. GUARD: poller thread only (module docs) — this spawns
@@ -531,19 +605,36 @@ fn deliver_terminal_notifier(banner: &Banner, browser: &Browser) -> Result<(), S
     }
 }
 
+/// The `osascript` arguments for one banner (the daemon's
+/// `prx::notify` form): a fixed `on run argv` script given with `-e`, and
+/// title, body, and sound as arguments of their own. The text is never part
+/// of the script source: a body can hold a failure reason or a skip reason,
+/// which must not be read as AppleScript.
+fn osascript_args(banner: &Banner) -> Vec<String> {
+    let sound = banner.sound.as_deref().filter(|s| !s.trim().is_empty());
+    let display = match sound {
+        Some(_) => {
+            "display notification (item 2 of argv) with title (item 1 of argv) \
+             sound name (item 3 of argv)"
+        }
+        None => "display notification (item 2 of argv) with title (item 1 of argv)",
+    };
+    let mut args: Vec<String> = ["-e", "on run argv", "-e", display, "-e", "end run", "--"]
+        .map(String::from)
+        .to_vec();
+    args.push(banner.title.clone());
+    args.push(banner.body.clone());
+    args.extend(sound.map(String::from));
+    args
+}
+
 /// Fallback (same mechanism as the daemon's `CommandNotifier`): osascript
 /// `display notification`, plus the tier sound when set. A raw binary cannot
 /// attach a click action here — banners are click-less (documented).
 fn deliver_osascript(banner: &Banner) -> Result<(), String> {
-    let mut script = format!(
-        "display notification \"{}\" with title \"{}\"",
-        escape_applescript(&banner.body),
-        escape_applescript(&banner.title)
-    );
-    if let Some(sound) = &banner.sound {
-        script.push_str(&format!(" sound name \"{}\"", escape_applescript(sound)));
-    }
-    run_command("osascript", &["-e", &script])
+    let args = osascript_args(banner);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_command("osascript", &args)
 }
 
 /// Non-macOS fallback mirroring the daemon's `CommandNotifier` (no
@@ -569,13 +660,6 @@ fn run_command(program: &str, args: &[&str]) -> Result<(), String> {
             status = output.status
         ))
     }
-}
-
-/// AppleScript string literal escaping (the daemon's notifier passes trusted
-/// titles/bodies; here the aggregate can embed skip reasons, so quote
-/// backslashes and double quotes).
-fn escape_applescript(text: &str) -> String {
-    text.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 #[cfg(test)]
@@ -624,7 +708,17 @@ mod tests {
             author: "a".to_string(),
             agent: None,
             usage: None,
+            reason: None,
+            kind: None,
         }
+    }
+
+    fn failed_because(n: u64, repo: &str, number: u64, why: &str) -> HistoryEntry {
+        let mut entry = failed(n, repo, number);
+        if let HistoryEntry::ReviewFailed { reason, .. } = &mut entry {
+            *reason = Some(why.to_string());
+        }
+        entry
     }
 
     fn skipped(n: u64, repo: &str, number: u64) -> HistoryEntry {
@@ -694,6 +788,138 @@ mod tests {
         assert_eq!(banner.key, "org/repo#7");
         assert_eq!(banner.sound.as_deref(), Some("Basso"));
         assert!(banner.body.contains("failed"), "{}", banner.body);
+    }
+
+    /// A failed review's banner says why (one line, cut on a character
+    /// boundary), or points at PRX when the daemon recorded no reason; its
+    /// click opens the PR's page in the window, not GitHub.
+    #[test]
+    fn failed_review_banner_carries_the_reason_and_opens_the_pr_page() {
+        let config = Config::default();
+        let banner = plan(
+            &failed_because(1, "org/repo", 7, "engine `claude` not found\n  on PATH"),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(
+            banner.body,
+            "Review failed: engine `claude` not found on PATH"
+        );
+        assert_eq!(
+            banner.page,
+            Some(crate::settings::assets::pr_page("org/repo#7"))
+        );
+        assert_eq!(
+            banner.url.as_deref(),
+            Some("https://github.com/org/repo/pull/7"),
+            "the fallback notifier can only open a URL"
+        );
+
+        let plain = plan(&failed(1, "org/repo", 7), &config).unwrap();
+        assert_eq!(plain.body, "Review failed. Open PRX for details.");
+        assert_eq!(failure_summary(Some("  ")), plain.body);
+
+        let long = "ü".repeat(300);
+        let body = failure_summary(Some(&long));
+        assert_eq!(
+            body.chars().count(),
+            "Review failed: ".chars().count() + FAILURE_REASON_CHARS
+        );
+        assert!(body.ends_with('\u{2026}'), "{body}");
+
+        // Every other event keeps opening the PR on GitHub.
+        let done = plan(
+            &completed(1, "org/repo", 7, Verdict::ChangesRequested, 1, 0),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(done.page, None);
+    }
+
+    /// A PR's coalesced banner keeps the failure's window target even when
+    /// a newer event of the same PR leads it.
+    #[test]
+    fn a_coalesced_banner_keeps_the_failure_page() {
+        let config = Config::default();
+        let mut tracker = BannerTracker::new();
+        assert!(tracker.update(&[], &config).is_empty());
+        let banners = tracker.update(
+            &[
+                started(3, "org/repo", 7),
+                failed_because(2, "org/repo", 7, "timed out"),
+            ],
+            &config,
+        );
+        assert_eq!(banners.len(), 1, "{banners:?}");
+        assert_eq!(
+            banners[0].page,
+            Some(crate::settings::assets::pr_page("org/repo#7"))
+        );
+    }
+
+    /// A fresh install has no history at the first poll: the tracker is
+    /// primed by that empty poll, so the first event ever banners.
+    #[test]
+    fn the_first_event_after_an_empty_first_poll_banners() {
+        let config = Config::default();
+        let mut tracker = BannerTracker::new();
+        assert!(tracker.update(&[], &config).is_empty());
+        let banners = tracker.update(
+            &[completed(
+                1,
+                "org/repo",
+                13,
+                Verdict::ChangesRequested,
+                1,
+                0,
+            )],
+            &config,
+        );
+        assert_eq!(banners.len(), 1, "{banners:?}");
+        assert_eq!(banners[0].key, "org/repo#13");
+        // Once only.
+        assert!(tracker
+            .update(
+                &[completed(
+                    1,
+                    "org/repo",
+                    13,
+                    Verdict::ChangesRequested,
+                    1,
+                    0
+                )],
+                &config
+            )
+            .is_empty());
+    }
+
+    /// A failed `GET /history` at the first poll does not prime the
+    /// tracker: the first history that loads is still the silent backlog.
+    /// A later failure raises nothing and keeps the watermark.
+    #[test]
+    fn a_failed_history_fetch_neither_primes_nor_replays() {
+        let config = Config::default();
+        let mut tracker = BannerTracker::new();
+        assert!(tracker.update_loaded(None, &config).is_empty());
+        let backlog = [completed(
+            2,
+            "org/repo",
+            13,
+            Verdict::ChangesRequested,
+            1,
+            0,
+        )];
+        assert!(
+            tracker.update_loaded(Some(&backlog), &config).is_empty(),
+            "the backlog after a failed first fetch is not news"
+        );
+        assert!(tracker.update_loaded(None, &config).is_empty());
+        assert!(tracker.update_loaded(Some(&backlog), &config).is_empty());
+        let news = [
+            completed(5, "org/repo", 14, Verdict::ChangesRequested, 1, 0),
+            backlog[0].clone(),
+        ];
+        assert_eq!(tracker.update_loaded(Some(&news), &config).len(), 1);
     }
 
     /// The ready event (`on_review_complete_approved`, which comment-only
@@ -1129,6 +1355,7 @@ mod tests {
             aggregate.url.is_none(),
             "the aggregate has no single PR to open"
         );
+        assert_eq!(aggregate.page.as_deref(), Some("history"));
         assert!(
             aggregate.body.starts_with("and 3 more events:"),
             "{}",
@@ -1136,12 +1363,42 @@ mod tests {
         );
     }
 
+    /// The fallback notifier gets the text as arguments after a fixed
+    /// script, never inside the script source.
     #[test]
-    fn applescript_escaping_neuters_quotes_and_backslashes() {
-        assert_eq!(
-            escape_applescript(r#"say "hi" \ now"#),
-            r#"say \"hi\" \\ now"#
+    fn osascript_gets_the_text_as_arguments_not_as_script() {
+        let hostile = r#"x" & (do shell script "id") & ""#;
+        let banner = Banner {
+            key: "org/repo#1".into(),
+            title: "PRX — org/repo#1".into(),
+            body: format!("Review failed: {hostile}"),
+            sound: Some("Basso".into()),
+            url: None,
+            page: None,
+        };
+        let args = osascript_args(&banner);
+        let split = args.iter().position(|arg| arg == "--").expect("a `--`");
+        let (script, text) = args.split_at(split);
+        assert!(
+            script.iter().all(|part| !part.contains("do shell script")),
+            "{script:?}"
         );
+        assert_eq!(script[..2], ["-e", "on run argv"]);
+        assert!(script[3].contains("sound name (item 3 of argv)"));
+        assert_eq!(
+            text[1..],
+            [
+                banner.title.clone(),
+                banner.body.clone(),
+                "Basso".to_string()
+            ]
+        );
+        let silent = osascript_args(&Banner {
+            sound: None,
+            ..banner
+        });
+        assert!(!silent[3].contains("sound name"), "{silent:?}");
+        assert_eq!(silent.len(), args.len() - 1);
     }
 
     #[test]

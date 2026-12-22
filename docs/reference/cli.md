@@ -50,6 +50,28 @@ read-only `status`/`history`/`insights`) go through the daemon when one is answe
 to best-effort in-process execution with a warning when it is down. `--dry-run` never touches the
 daemon at all — it runs the pipeline locally and prints what *would* have happened.
 
+`prx snooze --hours N` sleeps through pushes. When the snooze ends, the PR returns to the state it
+had, and a reviewed PR that was pushed to meanwhile is queued for re-review. `--until-push` wakes
+on the next push instead.
+
+While a review is running, commands that change PR state can time out; see
+[Troubleshooting](../troubleshooting.md#commands-time-out-while-a-review-is-running).
+
+## `prx status` and `prx history`
+
+`prx status` prints one row per tracked PR. A PR whose last review failed says so in its summary
+(`last review failed: engine timed out: …`) and has a line under its row with the kind of failure,
+the number of failures in a row when there is more than one, the engine, and the reason:
+
+```
+last review failed (engine timed out, 2 failures in a row, engine claude): agent timed out after 600s: claude -p
+```
+
+The line stays until a review of that PR completes. `prx history` shows the reason after
+`review failed`, in parentheses; entries written by an older prx have none. With `--json` both
+carry the fields described under [Failed reviews](ipc-api.md#failed-reviews). See
+[A review failed](../troubleshooting.md#a-review-failed).
+
 ## `prx review`
 
 `<target>` is a PR in any of these forms:

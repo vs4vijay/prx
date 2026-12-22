@@ -97,6 +97,9 @@
       briefUsage: usageRows(e.event === "brief" ? e.usage : e.summary_usage),
       duration: e.duration_seconds ? Math.round(e.duration_seconds / 60 * 10) / 10 + " min" : null,
       blocking: e.blocking_texts || [], posted: e.posted === undefined ? null : e.posted,
+      // Why a review run failed: {title, reason}; `reason` is "" for an
+      // entry an older daemon wrote.
+      failure: e.event === "review_failed" ? O.entryFailure(e) : null,
     };
   }
 
@@ -126,9 +129,17 @@
     })));
   }
 
-  function detail(e) {
+  // `openPr`: opens the entry's PR page, or null when its key is not one
+  // the window can open.
+  function detail(e, openPr) {
     const d = detailModel(e);
     const parts = [];
+    if (d.failure) {
+      parts.push(el("div", { class: "detail-block failure-block" }, [el("h3", { text: "Why it failed" }),
+        d.failure.reason ? el("p", { text: (e.kind ? d.failure.title + ": " : "") + d.failure.reason })
+          : e.kind ? el("p", { text: d.failure.title + "." })
+            : el("p", { class: "muted", text: "No reason was recorded for this run. The daemon's log may say more." })]));
+    }
     if (d.brief) parts.push(el("div", { class: "detail-block" }, [el("h3", { text: "Brief" }), el("p", { text: d.brief })]));
     if (e.event === "brief" && !d.brief) parts.push(el("p", { class: "muted", text: "This brief run failed; the previous brief was kept." }));
     if (d.blocking.length) parts.push(el("div", { class: "detail-block" }, [el("h3", { text: "Blocking findings" }),
@@ -148,6 +159,7 @@
     if (d.posted === false) meta.push("Not posted to GitHub");
     if (d.posted === true) meta.push("Posted to GitHub");
     if (meta.length) parts.push(el("p", { class: "muted", text: meta.join(" · ") }));
+    if (openPr) parts.push(el("div", {}, [UI.button("Show details", openPr, "small")]));
     return el("div", { class: "history-detail" }, parts);
   }
 
@@ -202,6 +214,16 @@
           const tags = [v.stateId ? O.pill(UI, v.stateId, v.summary) : el("span", { class: "ev", text: v.summary })];
           if (v.notPosted) tags.push(el("span", { class: "badge warn", text: "Not posted" }));
           if (v.engine) tags.push(el("span", { class: "badge", text: v.engine }));
+          // The PR's own page (pages-pr.js). A row with a detail is itself
+          // a button, so its link sits in the detail; a plain row carries
+          // it after its tags.
+          const S = root.prxSchema;
+          const openPr = S && S.prKeyValid(v.key) && app.openPr ? function () { app.openPr(v.key); } : null;
+          if (openPr && !v.hasDetail) {
+            const show = UI.button("Show details", openPr, "link small");
+            show.setAttribute("aria-label", "Show details of " + v.key);
+            tags.push(show);
+          }
           // Two lines (PR, then what happened) and two fixed trailing
           // columns (tokens, cost), so rows scan as a table.
           const line = [
@@ -217,7 +239,7 @@
             ? el("button", { type: "button", class: "list-row", "aria-expanded": open ? "true" : "false",
               onclick: function () { view.open = open ? null : v.id; draw(); } }, line)
             : el("div", { class: "list-row" }, line);
-          return el("div", { class: "history-item" + (open ? " open" : "") }, [row, open ? detail(e) : null]);
+          return el("div", { class: "history-item" + (open ? " open" : "") }, [row, open ? detail(e, openPr) : null]);
         })));
       }
       more.replaceChildren(view.done ? el("p", { class: "muted", text: view.entries.length ? "That's everything." : "" })

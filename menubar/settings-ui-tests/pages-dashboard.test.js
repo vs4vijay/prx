@@ -248,8 +248,15 @@ test("usage: an older daemon and a failing /usage each get their own note", asyn
   // The rest of the page is unaffected.
   assert.equal(stats(old).length, 4);
   const broken = await X.open("dashboard", { "usage.get": X.failing("usage log unreadable") });
-  assert.equal(section(broken, "Last 7 days").querySelector(".list-empty").textContent, "Token usage is unavailable right now.");
+  // A failing /usage says what the daemon said, and offers another go.
+  const failed = section(broken, "Last 7 days").querySelector(".usage-error");
+  assert.equal(failed.getAttribute("role"), "alert");
+  assert.equal(failed.querySelector("p").textContent, "Couldn't load token usage: usage log unreadable");
   assert.equal(stats(broken).length, 4);
+  const before = broken.calls("usage.get").length;
+  broken.fire(button(failed, "Try again"), "click");
+  await broken.settle();
+  assert.equal(broken.calls("usage.get").length, before + 1);
   // No engine reported a cost: a dash, with the reason.
   const free = await X.open("dashboard", { "usage.get": () => { const u = X.usage({ group: "none" }); u.overall.runs_with_cost = 0; u.runs_without_usage = 0; return u; } });
   assert.deepEqual(section(free, "Last 7 days").querySelectorAll(".stat").map((s) => texts(s, "span")).slice(1),
@@ -417,4 +424,72 @@ test("failing polls show a banner with the error, as text", async () => {
   // Synced again: the banner goes away on the next poll.
   const healthy = await X.open("dashboard");
   assert.equal(healthy.page.querySelector(".banner.error"), null);
+});
+
+// ---- rows open their PR, and failed review runs say why -----------------------
+
+test("Needs attention and Recent activity rows open the PR's own page", async () => {
+  const w = await X.open("dashboard");
+  const first = section(w, "Needs attention").querySelector(".list-row");
+  assert.equal(first.tagName, "BUTTON");
+  assert.equal(first.querySelector(".list-key").textContent, "acme/web#6");
+  w.fire(first, "click");
+  assert.deepEqual([w.window.prxApp.state.page, w.window.prxApp.state.pr], ["pr", "acme/web#6"]);
+
+  const again = await X.open("dashboard");
+  const recent = section(again, "Recent activity").querySelectorAll(".list-row");
+  assert.deepEqual(recent.map((r) => r.tagName), Array(recent.length).fill("BUTTON"));
+  const target = recent.find((r) => r.querySelector(".list-key").textContent === "solo/tool#7");
+  again.fire(target, "click");
+  assert.deepEqual([again.window.prxApp.state.page, again.window.prxApp.state.pr], ["pr", "solo/tool#7"]);
+});
+
+test("a history row whose key the window cannot open stays a plain row", async () => {
+  const odd = X.entry("pr_merged", "acme/api#1", X.MIN);
+  odd.repo = "not a repo";
+  const w = await X.open("dashboard", { "history.list": () => ({ entries: [odd, X.entry("pr_merged", "acme/api#11", 2 * X.MIN)] }) });
+  const recent = section(w, "Recent activity").querySelectorAll(".list-row");
+  assert.deepEqual(recent.map((r) => [r.tagName, r.querySelector(".list-key").textContent]), [["DIV", "not a repo#1"], ["BUTTON", "acme/api#11"]]);
+  // No button ever holds another.
+  assert.equal(w.page.querySelectorAll("button button").length, 0);
+});
+
+test("model: a failed review run needs attention, after changes requested and before runs in flight", () => {
+  const prs = [X.pr("a/b#1", "in_review"), X.failedPr("a/b#2"), X.pr("a/b#3", "reviewed_changes_requested", { summary: "1 blocking" }), X.pr("a/b#4", "pending")];
+  const m = D.dashboardModel({ prs: prs }, null, null, null, X.NOW);
+  assert.equal(m.counts.attention, 3);
+  assert.deepEqual(m.attention.map((a) => [a.key, a.stateId, a.detail, a.tip]),
+    [["a/b#3", "changes_requested", "1 blocking", ""], ["a/b#2", "failed", "Engine timed out", X.FAILURE_MESSAGE], ["a/b#1", "in_review", "", ""]]);
+  // Recent activity: the kind's name on the pill and the reason beside it;
+  // an entry from an older daemon has neither.
+  const recent = D.dashboardModel({ prs: [] }, { entries: [X.failedEntry("a/b#2", X.MIN), X.failedEntry("a/b#5", 2 * X.MIN, true)] }, null, null, X.NOW).recent;
+  assert.deepEqual(recent.map((r) => [r.stateId, r.text, r.reason]), [["failed", "Engine timed out", X.FAILURE_MESSAGE], ["failed", "Review failed", ""]]);
+  assert.equal(D.clip("short", 60), "short");
+  assert.equal(D.clip("x".repeat(80), 60), "x".repeat(59) + "…");
+  // A failing usage.get keeps its message; an older daemon's is not an error.
+  assert.equal(D.dashboardModel({ prs: [] }, null, null, { kind: "daemon", message: "usage log unreadable" }, X.NOW).usageError, "usage log unreadable");
+  assert.equal(D.dashboardModel({ prs: [] }, null, null, { kind: "unsupported", message: "no /usage" }, X.NOW).usageError, "");
+  assert.equal(D.dashboardModel({ prs: [] }, null, null, null, X.NOW).usageError, "");
+});
+
+test("a failed review run shows in Needs attention and Recent activity with its reason, as text", async () => {
+  const w = await X.open("dashboard", {
+    "status.get": () => X.status((s) => { s.prs.push(X.failedPr()); }),
+    "history.list": () => ({ entries: [X.failedEntry()].concat(X.history()) }),
+  });
+  assert.deepEqual(stats(w)[1], ["3", "Need attention"]);
+  const row = section(w, "Needs attention").querySelectorAll(".list-row").find((r) => r.querySelector(".list-key").textContent === "acme/api#13");
+  assert.equal(row.querySelector(".state").dataset.state, "failed");
+  assert.equal(row.querySelector(".state-text").textContent, "Failed");
+  assert.equal(row.querySelector(".list-aside").textContent, "Engine timed out");
+  assert.equal(row.getAttribute("title"), X.FAILURE_MESSAGE);
+  const event = section(w, "Recent activity").querySelectorAll(".list-row")[0];
+  assert.equal(event.querySelector(".list-key").textContent, "acme/api#13");
+  assert.equal(event.querySelector(".state-text").textContent, "Engine timed out");
+  assert.equal(event.querySelector(".failure-reason").textContent, D.clip(X.FAILURE_MESSAGE, 60));
+  assert.equal(event.getAttribute("title"), X.FAILURE_MESSAGE);
+  assert.deepEqual(X.markupIn(w.page), []);
+  assert.deepEqual(X.activeAttributes(w.page), []);
+  w.fire(row, "click");
+  assert.deepEqual([w.window.prxApp.state.page, w.window.prxApp.state.pr], ["pr", "acme/api#13"]);
 });

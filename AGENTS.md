@@ -14,6 +14,145 @@ Newest first. One entry per decision, in this format:
 What changed, why, and what to do differently from now on. Link the files or docs involved.
 ```
 
+### 2026-12-09: The 2026-12-09 change set was written without compiling
+
+The five entries below (core review and polling fixes, failure reasons, the live window, the menu
+bar's failure handling, the supervisor) were written in a session where `cargo` was not available: none of the Rust in them
+was built, linted, or run. Only the settings UI suites (`node --test
+menubar/settings-ui-tests/*.test.js`) were run. Before this change set merges it has to pass every
+command under [Build, test, lint](#build-test-lint) on Linux and macOS; expect compile and clippy
+fixes. Remove this entry once it has. The record of the change is
+`openspec/changes/review-failure-reasons-and-live-window/`.
+
+### 2026-12-09: Core fixes — true head and file count, labels fetched, body before inline comments, quiet oversize skips, pushes during a snooze
+
+A bug-fix pass over `src/`:
+
+- `src/github.rs`: `gh pr view` returns at most 100 `commits` (oldest first) and 100 `files`, so a
+  PR past either had the wrong head (reviews anchored to the 100th commit, read as drift, and ran
+  again) and a file count of 100. `PrDetail.head_sha` now comes from `headRefOid` and
+  `files_changed` from `changedFiles` (`VIEW_DETAIL_FIELDS`); the two lists are only the fallback
+  for a `gh` that reports neither. `labels` is in `LIST_FIELDS` and `VIEW_SNAPSHOT_FIELDS`
+  (`PrSummary.labels`, names only), so `skip.labels` matches for the first time: before, the
+  snapshot's labels were always empty.
+- `src/review.rs`: the review body is posted first and inline comments only after it succeeded; a
+  body that failed used to leave inline comments behind that the retry posted again. An oversized
+  PR whose size text equals the stored `skip_detail` returns `SkippedDiffTooLarge` without a
+  banner, a history line, or a save, so there is one of each per distinct size, not one per poll.
+  `ReviewDone` and `ReviewFailed` are applied with the time the run ended, not the time it began.
+- `src/machine.rs`: a reviewed PR restored by `SnoozeExpired` or `Unsnooze` whose head differs
+  from `last_reviewed_sha` goes to pending for re-review (`rereview_after_push`); a timed snooze
+  used to swallow the push. The same holds for a reviewed PR whose push arrives in the same poll
+  as a draft flip (`keep_state_unless_pushed`), which the poll reports as the flip alone.
+- `src/agent.rs`: after the agent exits, its output readers get `OUTPUT_GRACE` (2 s); a process
+  the agent left behind that holds the pipes open can no longer hang the run.
+- `src/daemon.rs`: a poll pass waiting for the state lock returns when shutdown is signalled, so
+  a graceful stop does not wait out an agent run.
+- `tests/fixtures/gh` routes the detail view on `additions` (checked before `headRefOid`, which
+  the detail field set now names too).
+
+From now on:
+
+- Never derive a PR's head or its file count from the `commits` / `files` lists; `gh` caps both
+  at 100. Use `headRefOid` and `changedFiles`. The same goes for any other list `gh` returns.
+- A change to a `gh` field set (`LIST_FIELDS`, `VIEW_SNAPSHOT_FIELDS`, `VIEW_DETAIL_FIELDS`,
+  `VIEW_BRIEF_FIELDS`) is mirrored in `tests/common/mod.rs` `LIST_ARGS` and in the fake `gh`'s
+  routing (`tests/fixtures/gh` picks a view by a field name in `--json`; check that the new set
+  still routes to one branch only).
+- Post the review body before anything that a retry would repeat. A write that must not be
+  duplicated goes after the last step that can fail the run.
+- A pipeline step that runs on every poll writes (banner, history, state) only when something
+  changed since it last wrote.
+- A machine transition applied at the end of a run takes a fresh `now`; the context built when the
+  run began can be two engine timeouts old.
+- A transition that restores or keeps a reviewed state compares the head with
+  `last_reviewed_sha` (or uses `keep_state_unless_pushed`), so a push is never dropped.
+- Never wait for a child's pipes to reach end-of-file without a bound once the child has exited.
+
+Skip rules are still evaluated only at discovery, reopen, and draft→ready; that did not change.
+Not fixed: the state lock held across a review, see
+[Known issue](#known-issue-the-state-lock-is-held-for-a-whole-review) under Gotchas.
+
+### 2026-12-09: A failed review carries its reason from the pipeline to every surface
+
+A review that failed used to leave one log line; the PR went back to *ready for review* and the
+banner said only "check agent and logs". Now the failure is stored: `PrRecord.last_failure`
+(`ReviewFailure {at, kind, message, engine}`, `src/state.rs`) from the failed run until a review
+of that PR completes, next to `review_attempts` (failures in a row). The `review_failed` history
+entry gains `kind` and `reason`, `StatusEntry` carries `last_failure` and `review_attempts`, the
+daemon's banner reads `<key>: review failed — <message>`, and `prx status` / `prx history` print
+the reason. `src/failure.rs` owns the kinds (`FailureKind`; an unknown wire value decodes as
+`Unknown`) and `sanitize_failure`, the one place a failure text is made safe: escape sequences
+and control characters out, one line, token-looking strings replaced with `[redacted]`, at most
+300 characters. A GitHub read that fails before the engine runs carries a `review::PreRunFailure`
+marker, and the daemon records it with `Pipeline::fail_before_run`. From now on:
+
+- A new way for a review to fail goes through `Pipeline::fail` (or `fail_before_run` when the
+  engine never ran) with a `FailureKind`. Do not log a failure and return; a failure that is only
+  in the log leaves the PR reading *ready for review*.
+- Failure text reaches a log, a file, a banner, or a client only after `sanitize_failure`. Engine
+  output is untrusted and may echo its environment.
+- A surface that says why a review failed reads `last_failure` (or the history entry's `kind` /
+  `reason`); it does not parse the summary line or the log. A new `FailureKind` needs its wire
+  name and label in `src/failure.rs` and a label in `overview.js` `FAILURE_LABELS`.
+- Refusals (skipped, already in review, nothing to review) are not failures and are not recorded.
+
+See [IPC API](docs/reference/ipc-api.md#failed-reviews) and
+[Troubleshooting](docs/troubleshooting.md#a-review-failed).
+
+### 2026-12-09: The PRX window refreshes when the app pushes, and after every action
+
+The window's pages waited for their own 10 s timer, and a page whose ⋯ menu had been used never
+redrew again, because the closed menu's button kept the focus. Now PRX.app calls
+`window.prxApp.refresh()` after a poll whose snapshot differs from the last one
+(`poller::snapshot_differs`, `Settings::state_changed` in `menubar/src/settings/mod.rs`), the
+sidebar has a Refresh button and ⌘R (`refreshNow` in `menubar/settings-ui/app.js`, which also
+sends the bridge call `app.refresh` so the menu re-reads the daemon), and the daemon indicator
+stays live on Settings pages. From now on, in `menubar/settings-ui/`:
+
+- After a call that changes something the daemon acts on a moment later (a review, a brief, a
+  pause), call `O.bump(app, live)`: `app.bump()` refreshes now and again after 1, 3, and 6 s.
+- To decide whether a poll may rebuild a page, use `O.busyUnder(node)` (a focused text field, or
+  an open menu or dropdown). Do not test `document.activeElement` yourself.
+- A row that names a PR opens its page with `app.openPr(key)` (the Dashboard's attention and
+  activity rows and History do).
+- A Settings page that shows daemon state registers `app.onRefresh(hook)` instead of polling.
+- Row notes are made with `O.makeNote` and dropped with `O.noteExpired` (30 s, or when the PR's
+  last review or failure changes); error notes stay.
+- A failed run is the state `failed` (`O.stateOf`), described by `O.failureNote` /
+  `O.shownFailure` and drawn with `O.failureBanner`; failure text is set as text, never markup.
+
+The test DOM (`fake-dom.js`) has the `#refresh` and `#refresh-status` nodes and the fake daemon
+answers `app.refresh`.
+
+### 2026-12-09: Menu bar — failed PRs need attention, old messages leave, a failed fetch is not "empty"
+
+In `menubar/src/`: a pending PR with a `last_failure` counts as needing attention
+(`model::needs_attention`, the same rule as `needsAttention` in `overview.js`), shows the failed
+symbol, and its submenu has a *Last review failed: …* line (`model::failure_line`). The app's
+failure banner carries the reason (`banners::failure_summary`) and a `Banner.page`; a click opens
+the PR's page in the window (`notify_center::set_window_opener`, `click_target`). A review,
+approve, block, or unblock that fails from the menu raises a banner as well as the message line,
+and the message line leaves after 60 s (`model::MESSAGE_TTL`, `MessageLine::expire`).
+`Snapshot.history_ok` records whether the history fetch worked: a failed one keeps the previous
+entries on show and feeds neither the banners nor the bell, and `BannerTracker.primed` marks the
+cold start explicitly, so an empty first poll no longer makes the next entry look like backlog.
+The `osascript` fallback passes its text as arguments, as `src/notify.rs` does. From now on: a
+fetch that failed is `None`, never an empty list (`Snapshot::loaded_history`); a banner about one
+PR's problem sets `page` to `settings::assets::pr_page(key)`; and text that came from the daemon
+or an engine never goes into script source.
+
+### 2026-12-09: Supervisor — SIGKILL after the stop grace, exit 75 is not a failure
+
+`menubar/src/supervisor.rs`: a daemon being replaced that is still alive `STOP_GRACE` (10 s)
+after its SIGTERM is sent SIGKILL, once, as `prx daemon stop` does; before, a daemon that ignored
+SIGTERM blocked the replacement for good. When another daemon takes over meanwhile (launchd's
+KeepAlive, the CLI), `replacing` is cleared and that daemon is supervised like any other. An
+owned daemon that exits with `prx::daemon::RESTART_EXIT_CODE` (75) gets a fresh start at once
+and no failure is counted, within `HealthPolicy`; one that asks again inside the health gap is
+treated as a failure. From now on, a new supervisor path that stops a daemon bounds its wait with
+`STOP_GRACE`, and exit 75 stays out of the crash count (`RestartPolicy`).
+
 ### 2026-11-17: One window flow for every manual review; restart-required gets the restart action
 
 The PR details page (`menubar/settings-ui/pages-pr.js`) and the Pull requests page share the
@@ -240,6 +379,7 @@ src/                  core crate: CLI, daemon, state machine, review pipeline, I
   chat.rs               Review Chat: `prx chat`, resume/new decision, chat prompt, terminal script
   preflight.rs          manual-review pre-flight: skip and diff-size warnings, `blocked` reasons
   health.rs             pure per-repo poll health: failing streaks, restart recommendation
+  failure.rs            pure: why a review failed (`FailureKind`) and `sanitize_failure` for its text
   github.rs             all GitHub I/O, through the `gh` CLI
   config.rs, config_edit.rs   YAML config load/validate/merge and the starter config; `prx config set|edit`
   history.rs, insights.rs, usage.rs   history log, analytics, token usage
@@ -381,6 +521,10 @@ Do not commit or push unless asked.
 - **`.claude` is a symlink to `.agents`.** Edit files under `.agents/`.
 - **Workflow.** Changes are planned as OpenSpec proposals under `openspec/changes/` before
   implementation.
+- **Window freshness.** PRX.app pushes `prxApp.refresh()` only when a poll's snapshot differs
+  (`poller::snapshot_differs`); the page's own 10 s poll is the fallback. A page that changes
+  something calls `O.bump`; a page that guards a redraw uses `O.busyUnder`, since a closed menu's
+  button keeps the focus.
 - **Hot reload exception.** Config reloads live, except `max_concurrent_reviews`, which is sized
   at daemon start; until a restart the daemon reports it in `restart_required`.
 - **Legacy names still accepted.** `agents:` / `agent` (now `engines:` / `engine`) and
@@ -393,6 +537,32 @@ Do not commit or push unless asked.
 - **Published media.** Everything under `docs/media/` must come from the demo dataset. Do not
   commit a capture of a real setup, and do not hand-edit generated images. See
   [Demo data and media](docs/development.md#demo-data-and-media).
+- **`gh` lists stop at 100.** `gh pr view --json commits,files` returns at most 100 of each
+  (commits oldest first). Head and file count come from `headRefOid` and `changedFiles`.
+- **`gh` field sets and the fakes.** The fake `gh` (`tests/fixtures/gh`) picks a `pr view` answer
+  by a field name in `--json` (`additions` → detail, `headRefOid` → snapshot, `body` → brief view,
+  else state), and `LIST_ARGS` in `tests/common/mod.rs` spells out the list call. Change a field
+  set in `src/github.rs` and both have to follow.
+- **Lingering agent children.** A process an agent leaves running keeps its stdout and stderr
+  open. prx stops reading 2 s after the agent exits (`OUTPUT_GRACE` in `src/agent.rs`) and uses
+  what arrived; it does not kill that process.
+
+### Known issue: the state lock is held for a whole review
+
+Not fixed. `execute_job` in `src/daemon.rs` takes the state lock (`Shared::lock_state`) and holds
+it across the entire pipeline run, engine included. While a review runs:
+
+- every IPC call that changes state (pause, resume, snooze, ignore, unignore, approve) waits for
+  the lock and can run into the client's 30 s timeout (`CLIENT_TIMEOUT` in `src/ipc.rs`);
+- poll passes wait too (they give up only on shutdown);
+- `max_concurrent_reviews` above 1 has no effect: a second job gets its permit and then waits for
+  the lock.
+
+Reads (`GET /status` and the like) are served from the state cache and keep working. The fix is
+to run the pipeline on a cloned record and take the lock again only to commit the result; until
+then, do not add work that holds the lock longer, and do not rely on concurrent reviews in tests
+or docs. The user-facing note is in
+[Troubleshooting](docs/troubleshooting.md#commands-time-out-while-a-review-is-running).
 
 ## Domain knowledge
 
@@ -403,6 +573,20 @@ obvious from one file.
   `reviewed_changes_requested`, `skipped` (reasons `draft`, `config`, `snoozed`, `ignored`; a
   `config` skip stores the matched rule in `skip_detail`), `merged`, `closed`. `in_review` is held in memory only until the run ends, so a crash never
   strands a PR there.
+- **Skip rules** (`machine::skip_decision`: drafts, authors, labels, branches) are evaluated when
+  a PR is discovered, when a closed PR is reopened, and when a draft becomes ready, and at no
+  other time: a label added later, or a rule added to the config later, does not skip a PR that
+  is already tracked. Labels are fetched with the list and snapshot views and matched by name,
+  case-insensitive and exact.
+- **Snooze and pushes**: an *until next push* snooze wakes on the push. A timed snooze sleeps
+  through pushes (only `head_sha` is refreshed); when it expires or the user unsnoozes, the PR
+  returns to its previous state, and a reviewed PR whose head no longer equals
+  `last_reviewed_sha` goes to pending for re-review with the cooldown anchored to that moment. A
+  push that arrives in the same poll as a draft flip starts the re-review on that poll, unless
+  the PR becomes `skipped (draft)`.
+- **Diff-size cap**: an oversized PR stays reviewable with `diff_too_large` set and the size in
+  `skip_detail`, and is re-checked on every poll. The banner and the `review_skipped` history
+  line are written once per distinct size text.
 - **Review manifest**: the engine's only output. `manifest_version` 1; `verdict` is `approved`,
   `changes_requested`, or `comment_only`; findings have severity `blocking` or `nit`. Any
   `blocking` finding forces `changes_requested`. Invalid manifests, crashes, and timeouts are
@@ -413,11 +597,23 @@ obvious from one file.
   then waits for the human's approval.
 - **Engines**: `type: agent` (a local CLI; built-ins `pi`, `claude`, `codex`) or `type: llm_api`
   (`anthropic`, `openai`, `openai_compatible`). See [docs/guides/engines.md](docs/guides/engines.md).
+- **Review failures**: a failed review (after its one retry) puts the PR back to `pending` with a
+  fresh cooldown anchor and stores `last_failure` (`at`, `kind`, `message`, `engine`) and
+  `review_attempts` (failures in a row) on the record. Both are cleared when a review completes or
+  a closed PR is reopened. The message is sanitised once, in `Pipeline::fail`
+  (`failure::sanitize_failure`: one line, 300 characters, secrets redacted); banners cut it to
+  120. Kinds: `engine_not_found`, `engine_timeout`, `engine_failed`, `invalid_manifest`,
+  `engine_config`, `api_key_missing`, `llm_api`, `github_read`, `github_post`, `internal`,
+  `unknown`. A pending PR with a `last_failure` is shown as *Failed* and counts as needing
+  attention in the menu bar and the window.
 - **Review modes**: `review comment` (default), `monitor` (review, never post), `off` (no polling,
   no reviews). A **pause** is different: daemon-wide, timed, and polling continues. `off` is a
   stop switch for explicit reviews too: `prx review` declines with or without a daemon.
 - **Cooldowns** are anchored to the PR's GitHub creation time (first review) and to the detection
-  of new commits (re-review). An explicit single-PR review bypasses them.
+  of new commits (re-review). Anchors set by a run are end-of-run: a failed review re-anchors to
+  the moment it failed, and a review that finishes on a head that moved meanwhile re-anchors to
+  the moment it finished; `last_review_at` is the end of the run too. An explicit single-PR
+  review bypasses cooldowns.
 - **Config resolution**: defaults ← org ← repo, most specific wins; partial structures merge field
   by field. A broken config file never stops the daemon: it keeps the last good config and
   reports `config_error`.

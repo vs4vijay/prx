@@ -98,6 +98,31 @@ impl ReviewPanelResult {
     }
 }
 
+/// What became of the panel: the three cases the shell tells apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PanelOutcome {
+    /// Cancel (or Esc): nothing to do and nothing to say.
+    Cancelled,
+    /// "Review" with an empty PR reference: nothing is sent, and the menu
+    /// says so ([`EMPTY_REFERENCE_MESSAGE`]) instead of looking as if the
+    /// review had started.
+    Empty,
+    /// "Review": the request to send.
+    Request(String, ReviewOverrides),
+}
+
+/// The menu's message line for [`PanelOutcome::Empty`].
+pub const EMPTY_REFERENCE_MESSAGE: &str = "\u{26a0} no PR reference entered \u{2014} nothing sent";
+
+/// Classify what [`ask`] returned (`None` = Cancel).
+pub fn panel_outcome(result: Option<ReviewPanelResult>) -> PanelOutcome {
+    match result.map(ReviewPanelResult::into_request) {
+        None => PanelOutcome::Cancelled,
+        Some(None) => PanelOutcome::Empty,
+        Some(Some((target, overrides))) => PanelOutcome::Request(target, overrides),
+    }
+}
+
 /// The reference field's placeholder: both full forms the daemon accepts.
 const REFERENCE_PLACEHOLDER: &str = "acme/api#42 or https://github.com/acme/api/pull/42";
 
@@ -345,5 +370,22 @@ mod tests {
     #[test]
     fn an_empty_reference_does_nothing() {
         assert_eq!(result("  ", Some("codex"), false, "x").into_request(), None);
+    }
+
+    /// Cancel is silent; "Review" with an empty reference is its own
+    /// outcome (the shell shows a line for it); anything else is a request.
+    #[test]
+    fn cancel_and_an_empty_reference_are_told_apart() {
+        assert_eq!(panel_outcome(None), PanelOutcome::Cancelled);
+        assert_eq!(
+            panel_outcome(Some(result(" \n", None, true, "focus on auth"))),
+            PanelOutcome::Empty
+        );
+        assert_eq!(
+            panel_outcome(Some(result(" acme/api#42 ", None, true, ""))),
+            PanelOutcome::Request("acme/api#42".into(), ReviewOverrides::default())
+        );
+        assert!(EMPTY_REFERENCE_MESSAGE.starts_with("\u{26a0} "));
+        assert!(EMPTY_REFERENCE_MESSAGE.ends_with("nothing sent"));
     }
 }

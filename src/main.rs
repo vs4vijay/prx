@@ -530,12 +530,19 @@ fn format_history_entry(entry: &HistoryEntry) -> String {
                 title
             )
         }
-        H::ReviewFailed { usage, .. } => {
+        H::ReviewFailed { usage, reason, .. } => {
+            // The recorded reason (already sanitised and capped); entries
+            // written before reasons were recorded have none.
+            let why = match reason.as_deref() {
+                Some(reason) if !reason.is_empty() => format!(" ({reason})"),
+                _ => String::new(),
+            };
             format!(
-                "{} {} {:<16} review failed{} · {}",
+                "{} {} {:<16} review failed{}{} · {}",
                 ts,
                 entry.icon(),
                 key,
+                why,
                 tokens_text(&[usage.as_ref()]),
                 title
             )
@@ -1713,8 +1720,9 @@ mod tests {
                 "2026-08-22 10:05 \u{1f50d} org/one#7        review started · Add feature",
             ),
             (
+                // `common` carries a `reason`: a failed review shows it.
                 common("review_failed"),
-                "2026-08-22 10:05 \u{274c} org/one#7        review failed · Add feature",
+                "2026-08-22 10:05 \u{274c} org/one#7        review failed (diff too large) · Add feature",
             ),
             (
                 common("review_skipped"),

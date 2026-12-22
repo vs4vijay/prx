@@ -116,7 +116,9 @@
     // Review Chat changes nothing in PRX, so it stays on merged PRs too.
     menu.push({ separator: true });
     menu.push({ id: "chat", label: "Open Review Chat\u2026", disabled: false });
-    return { buttons: buttons, menu: menu };
+    // Next to the reason a review run failed (status `last_failure`).
+    const failure = O.shownFailure(pr) && reviewable ? [{ id: "retry", label: "Retry review", disabled: false }] : [];
+    return { buttons: buttons, menu: menu, failure: failure };
   }
 
   // The review.request params an action sends (the Pull requests page's).
@@ -133,6 +135,8 @@
     if (pr.head_branch) facts.push({ label: "Branch", value: pr.head_branch, mono: true });
     const detail = typeof pr.skip_detail === "string" ? pr.skip_detail.trim() : "";
     if (detail) facts.push({ label: pr.state === "skipped" ? "Skipped" : "Review skipped", value: detail });
+    const failure = O.shownFailure(pr, now);
+    if (failure) facts.push({ label: "Last review run", value: [failure.title, O.failureMeta(failure)].filter(Boolean).join(" \u00b7 ") });
     if (pr.engine) facts.push({ label: "Review engine", value: pr.engine });
     if (pr.created_at) facts.push({ label: "Opened", value: O.ago(pr.created_at, now) });
     if (pr.human_approved_at) facts.push({ label: "You approved", value: O.ago(pr.human_approved_at, now) });
@@ -164,7 +168,8 @@
     const key = app.prKey();
     const view = app.view("pr", function () { return { notes: {}, confirm: {} }; });
     if (!view.confirm) view.confirm = {};
-    let status = null, latest = null;
+    // `historyDown`: the last history.list failed (the review section says so).
+    let status = null, latest = null, historyDown = false;
     const back = el("button", { type: "button", class: "link back-link", onclick: function () { app.go("prs"); } },
       [el("span", { "aria-hidden": "true", text: "‹ " }), el("span", { text: "Pull requests" })]);
     const body = el("div", { class: "pr-page", "aria-busy": "true" });
@@ -185,14 +190,19 @@
         [UI.button("Show pull requests", function () { app.go("prs"); }, "primary")]);
     }
 
-    function note(text, kind) { view.notes[key] = { text: text, kind: kind || "" }; draw(); }
+    // The note under the actions (overview.js makeNote): timestamped, so
+    // draw() can drop an ok / neutral one once it is old news. `busy` marks
+    // a call in flight.
+    function note(text, kind, busy) { view.notes[key] = O.makeNote(kind, text, current(), Date.now(), busy); draw(); }
+    function current() { return ((status && status.prs) || []).find(function (p) { return p.key === key; }) || null; }
 
     function send(req) {
-      note("Requesting…");
+      note("Requesting…", "", true);
       bridge.call("review.request", req).then(function (result) {
         const queued = (result && result.enqueued) || [];
         note(result && result.note ? result.note : queued.length ? "Queued " + queued.join(", ") + "." : "Nothing was queued.", "ok");
-        live.refresh();
+        // The daemon starts the run a moment later: refresh now and again.
+        O.bump(app, live);
       }, function (error) {
         note(O.isOffline(error) ? "The PRX daemon is not running." : error.message, "error");
       });
@@ -203,7 +213,7 @@
     function request(pr, action) {
       const req = reviewRequest(action, pr);
       delete view.confirm[key];
-      note("Requesting…");
+      note("Requesting…", "", true);
       O.reviewPreflight(bridge, req, function (answer) {
         delete view.notes[key];
         view.confirm[key] = { req: req, answer: answer };
@@ -215,7 +225,7 @@
 
     // Review Chat: PRX.app opens a terminal running `prx chat <key>`.
     function openChat(pr) {
-      note("Opening Review Chat…");
+      note("Opening Review Chat…", "", true);
       bridge.call("app.review_chat.open", { key: pr.key }).then(function () {
         note("Review Chat opened in Terminal.", "ok");
       }, function (error) {
@@ -226,7 +236,7 @@
     // What each action id does. Add an entry with its actionsFor descriptor.
     const HANDLERS = {
       open: function (pr) { window.open(pr.html_url, "_blank", "noopener"); },
-      review: request, engine: request, nopost: request, chat: openChat,
+      review: request, engine: request, nopost: request, retry: request, chat: openChat,
     };
     function runner(pr, action) { return function () { if (HANDLERS[action.id]) HANDLERS[action.id](pr, action); }; }
 
@@ -258,13 +268,32 @@
       ]);
     }
 
+    // Why the last review run failed, with "Retry review" (the same
+    // pre-flight as Review). Nothing for an older daemon: the review section
+    // keeps its one-line pointer to History then.
+    function failureSection(pr) {
+      const f = O.shownFailure(pr, Date.now());
+      if (!f) return null;
+      const retry = actionsFor(pr, status).failure.map(function (a) {
+        const b = el("button", { type: "button", class: "btn small", "data-action": a.id, onclick: runner(pr, a) }, [el("span", { text: a.label })]);
+        b.disabled = !!a.disabled;
+        return b;
+      });
+      return O.failureBanner(UI, f, retry);
+    }
+
     function reviewSection(pr) {
       const r = reviewModel(pr, latest, Date.now());
+      // The generic line only when the daemon sent no reason (the banner
+      // above says it otherwise).
+      if (O.shownFailure(pr)) r.failedSince = false;
       const head = el("div", { class: "brief-head" }, [el("h3", { text: "Latest review" })]);
+      const noHistory = historyDown ? el("p", { class: "brief-dates history-unavailable", text: "History unavailable: this shows what the daemon's status has." }) : null;
       if (!r.reviewed) {
         return el("section", { class: "review-card", "aria-label": "Latest review of " + pr.key }, [head,
           el("p", { class: "brief-empty", text: O.isTerminal(pr) ? "This PR was never reviewed." : "Not reviewed yet." }),
-          r.failedSince ? el("p", { class: "inline-note error", text: "The last review run failed. See History for details." }) : null]);
+          r.failedSince ? el("p", { class: "inline-note error", text: "The last review run failed. See History for details." }) : null,
+          noHistory]);
       }
       const meta = [r.when ? "Reviewed " + r.when : null, r.engine ? "with " + r.engine : null, r.duration ? "in " + r.duration : null]
         .filter(Boolean).join(" ");
@@ -281,6 +310,7 @@
         r.unlisted && r.blocking.length ? el("p", { class: "brief-dates", text: O.formatCount(r.unlisted, "more blocking finding") + " not recorded in history." }) : null,
         r.nits ? el("p", { class: "brief-dates", text: O.formatCount(r.nits, "nit") + ": read them in the review on GitHub." }) : null,
         r.failedSince ? el("p", { class: "inline-note error", text: "A later review run failed. See History for details." }) : null,
+        noHistory,
       ]);
     }
 
@@ -297,6 +327,9 @@
       body.removeAttribute("aria-busy");
       const pr = (status.prs || []).find(function (p) { return p.key === key; });
       if (!pr) { body.replaceChildren(notTracked(key)); return; }
+      // An ok / neutral note goes after a while or once the PR's last review
+      // or failure changed; errors stay.
+      if (O.noteExpired(view.notes[key], pr, Date.now())) delete view.notes[key];
       const m = detailModel(pr, Date.now());
       const sync = syncProblem(status, key, Date.now());
       // replaceChildren would show a null as the text "null": drop them.
@@ -312,6 +345,7 @@
           el("h1", { class: "pr-title", text: m.title }),
         ]),
         actionsRow(pr),
+        failureSection(pr),
         briefs.card(pr),
         reviewSection(pr),
         factsList(pr),
@@ -320,7 +354,8 @@
 
     const live = O.poller(app, function () {
       const repo = splitPrKey(key).repo;
-      // History is best effort: without it the review comes from status.
+      // History is best effort: without it the review comes from status
+      // (and the review section says history is unavailable).
       return Promise.all([bridge.call("status.get", {}),
         bridge.call("history.list", { repo: repo, limit: HISTORY_LIMIT }).then(null, function () { return null; })]);
     }, function (error, values) {
@@ -331,11 +366,12 @@
         return;
       }
       status = values[0];
+      historyDown = !values[1];
       if (values[1]) latest = latestReview(values[1].entries, key);
       briefs.update(status);
-      // Don't rebuild under an open action menu.
-      const active = document.activeElement;
-      if (active && body.contains(active) && active.closest(".menu-anchor")) return;
+      // Don't rebuild under an open action menu. A closed menu's trigger
+      // keeps the focus and does not count (overview.js busyUnder).
+      if (O.busyUnder(body)) return;
       draw();
     });
     live.refresh();

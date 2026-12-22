@@ -97,6 +97,21 @@ impl BellTracker {
         BellTracker::default()
     }
 
+    /// Feed one poll whose history may not have loaded
+    /// ([`crate::poller::Snapshot::loaded_history`]). `None` (a failed
+    /// `GET /history`) changes nothing: it must not prime the tracker as if
+    /// there were no history, or the next good poll's backlog would ring.
+    pub fn update_loaded(
+        &mut self,
+        history: Option<&[HistoryEntry]>,
+        prs: &[StatusEntry],
+        enabled: bool,
+    ) {
+        if let Some(history) = history {
+            self.update(history, prs, enabled);
+        }
+    }
+
     /// Feed one poll: its history (newest first) and its PRs. With the bell
     /// off nothing is tracked, but the watermark still moves, so turning it
     /// on later does not ring for old reviews.
@@ -270,6 +285,30 @@ mod tests {
         let history = vec![review(1, "o/r#1", Verdict::Approved)];
         bell.update(&history, &[ready("o/r#1")], true);
         assert_eq!(bell.counts(), BellCounts::default());
+    }
+
+    /// A failed history fetch at the first poll does not prime the bell:
+    /// the first poll that loads is still the backlog. A later failure
+    /// leaves the unopened PRs and the watermark alone.
+    #[test]
+    fn a_failed_history_fetch_neither_primes_nor_clears_the_bell() {
+        let mut bell = BellTracker::new();
+        bell.update_loaded(None, &[ready("o/r#1")], true);
+        let backlog = vec![review(1, "o/r#1", Verdict::Approved)];
+        bell.update_loaded(Some(&backlog), &[ready("o/r#1")], true);
+        assert_eq!(bell.counts(), BellCounts::default(), "backlog, not news");
+
+        let history = newest_first(vec![
+            review(1, "o/r#1", Verdict::Approved),
+            review(2, "o/r#2", Verdict::ChangesRequested),
+        ]);
+        let prs = [ready("o/r#1"), blocked("o/r#2")];
+        bell.update_loaded(Some(&history), &prs, true);
+        assert_eq!(bell.kind("o/r#2"), Some(BellKind::Blocked));
+        bell.update_loaded(None, &prs, true);
+        assert_eq!(bell.counts().total(), 1, "a failed fetch keeps the bell");
+        bell.update_loaded(Some(&history), &prs, true);
+        assert_eq!(bell.counts().total(), 1, "and nothing rings twice");
     }
 
     #[test]

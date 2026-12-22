@@ -100,29 +100,48 @@
     ]);
   }
 
-  // The pause next to the mode: read from the daemon now and every 30 s
-  // while the page is shown (General is not an Overview page, so the app
-  // does not poll it).
+  // The pause next to the mode: read from the daemon when the page opens,
+  // then kept current by the shell (General is not an Overview page, so it
+  // has no poller): app.onRefresh hands this every status the shell reads
+  // (the host's push, the 10 s poll, the Refresh button, app.bump).
   function pauseSlot(app) {
     const O = window.prxOverview;
     const bridge = window.prxBridge;
     const slot = UI.el("div", { class: "pause-slot" });
-    let status;
+    if (!O || !bridge) return slot;
     // Start (the menu bar's durations), restart, or lift the pause; a
-    // failure (daemon offline, a refusal) shows inline under the text.
-    const controls = O && bridge ? O.pauseControls(UI, bridge, refresh) : null;
-    function draw() {
-      slot.replaceChildren(O.pausePanel(UI, status === null ? null : O.pauseState(status, Date.now()), controls));
+    // failure (daemon offline, a refusal) shows inline under the text. A
+    // change shows at once and is read again over the next seconds.
+    const controls = O.pauseControls(UI, bridge, function () {
+      if (app.bump) app.bump(); else refresh();
+    });
+    // The daemon answered with an error (it is running): say what it said
+    // instead of "isn't running".
+    function failed(error) {
+      return UI.el("div", { class: "pause-panel", role: "status" }, [
+        UI.el("span", { class: "pause-glyph", "aria-hidden": "true" }, [UI.icon("pause")]),
+        UI.el("div", { class: "pause-text" }, [
+          UI.el("p", { class: "pause-title", text: "Pause unknown" }),
+          UI.el("p", { class: "help pause-read-error", text: "Couldn't read the pause: " + ((error && error.message) || "the daemon did not answer.") }),
+        ]),
+        UI.button("Try again", refresh, "small"),
+      ]);
+    }
+    function apply(status, error) {
+      if (error && !O.isOffline(error)) slot.replaceChildren(failed(error));
+      else slot.replaceChildren(O.pausePanel(UI, status ? O.pauseState(status, Date.now()) : null, controls));
     }
     function refresh() {
-      if (!O || !bridge) return Promise.resolve();
-      return bridge.call("status.get", {}).then(function (s) { status = s; draw(); }, function () { status = null; draw(); });
+      return bridge.call("status.get", {}).then(function (s) {
+        app.online(true);
+        apply(s, null);
+      }, function (error) {
+        if (O.isOffline(error)) app.online(false);
+        apply(null, error || new Error("failed"));
+      });
     }
+    if (app.onRefresh) app.onRefresh(apply);
     refresh();
-    const timer = setInterval(function () {
-      if (!slot.isConnected) { clearInterval(timer); return; }
-      refresh();
-    }, 30000);
     return slot;
   }
 

@@ -123,7 +123,9 @@ test("Install links the tool, and a failure leaves the button usable", async () 
 
 test("a host without app.info reports it and leaves the rest of General working", async () => {
   const w = await X.open("general", { "app.info": () => { throw bridgeError("bad_request", "unknown method app.info"); } });
-  assert.equal(alertOf(w, "app.login_item"), "unknown method app.info");
-  assert.equal(toggle(w).disabled, true);
+  assert.equal(section(w).querySelector(".app-section-error .banner-text").textContent,
+    "Couldn't read these from the PRX app: unknown method app.info");
+  assert.equal(alertOf(w, "app.login_item"), null);
+  assert.deepEqual([toggle(w).disabled, install(w).disabled], [true, true]);
   assert.equal(X.field(w, "defaults.poll_interval_minutes").value, "10");
 });

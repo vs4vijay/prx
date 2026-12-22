@@ -208,3 +208,63 @@ test("icons: every icon the UI names is drawn", () => {
   assert.ok(named.size > 20, "the scan found the icon calls");
   named.forEach((name) => assert.ok(drawn(name), "icon " + name + " is used but not drawn"));
 });
+
+// ---- freshness -----------------------------------------------------------------
+
+test("index.html: a Refresh button and its status line sit with the daemon indicator", () => {
+  const html = read("index.html");
+  const row = html.slice(html.indexOf('<div class="daemon-row">'), html.indexOf("</aside>"));
+  assert.match(row, /<p id="daemon" class="daemon" role="status"><\/p>\s*<button type="button" id="refresh" class="icon-button" aria-label="Refresh"/);
+  assert.match(row, /<p id="refresh-status" class="refresh-status" role="status" aria-live="polite" hidden><\/p>/);
+  // The button is drawn from the icon set, and both have their styles.
+  assert.ok(icons()("refresh").children.length > 0);
+  const css = read("app.css");
+  ["#refresh[aria-busy=\"true\"]", ".refresh-status", ".daemon-row"].forEach((rule) => assert.ok(css.includes(rule), rule));
+});
+
+test("the host's contract: prxApp.refresh() and prxApp.configChanged(revision), safe on every page", async () => {
+  const X = require("./page-fixtures.js");
+  for (const page of ["dashboard", "prs", "history", "usage", "general", "repos", "raw"]) {
+    const w = await X.open(page);
+    const app = w.window.prxApp;
+    assert.equal(typeof app.refresh, "function", page);
+    assert.equal(app.refresh.length, 0, "no arguments");
+    assert.equal(typeof app.refreshNow, "function", page);
+    const before = w.sent.length;
+    // Many pushes in a row cost one round of reads.
+    for (let i = 0; i < 5; i++) assert.doesNotThrow(() => app.refresh(), page);
+    const burst = w.sent.length - before;
+    await w.settle();
+    assert.ok(burst >= 1, page + " asks the daemon");
+    assert.ok(w.sent.slice(before).every((m) => /\.(get|list)$/.test(m.method)), page + ": a refresh only reads");
+    const settled = w.sent.length;
+    for (let i = 0; i < 5; i++) app.refresh();
+    assert.equal(w.sent.length - settled, burst, page + ": the next round costs the same");
+    await w.settle();
+    assert.equal(app.app.isDirty(), false, page);
+  }
+});
+
+test("a brief request is followed by app.bump(): the page is read again over the next seconds", async () => {
+  const X = require("./page-fixtures.js");
+  const w = await X.open("dashboard");
+  const action = w.page.querySelectorAll(".brief-action").find((b) => !b.disabled);
+  assert.ok(action, "the dashboard offers a brief action");
+  const timers = w.timers.length;
+  action.click();
+  await w.settle();
+  assert.equal(w.calls("brief.request").length, 1);
+  assert.ok(w.timers.length - timers >= 3, "bump's later refreshes are scheduled");
+  const reads = w.calls("status.get").length;
+  w.runTimers();
+  await w.settle();
+  assert.ok(w.calls("status.get").length > reads);
+  // Leaving the page: what bump left scheduled does nothing.
+  w.window.prxApp.app.bump();
+  w.window.prxApp.go("general");
+  await w.settle();
+  const after = w.calls("status.get").length;
+  w.runTimers();
+  await w.settle();
+  assert.equal(w.calls("status.get").length, after);
+});

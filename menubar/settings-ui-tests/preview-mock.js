@@ -808,6 +808,7 @@
       case "review.request": return wrap(review(p));
       case "review.preflight": return { ok: true, result: preflight(p) };
       case "app.review_chat.open": return { ok: true, result: { opened: p.key } };
+      case "app.refresh": return { ok: true, result: { refreshed: true } };
       case "brief.request": return wrap(requestBrief(p));
       case "pause.start": return wrap(startPause(p));
       case "pause.resume": pausedUntil = undefined; return { ok: true, result: { ok: true, changed: true, paused_until: null } };

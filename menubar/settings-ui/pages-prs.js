@@ -135,6 +135,7 @@
 
   // Display row for a PR.
   function rowModel(pr, now) {
+    const failure = O.shownFailure(pr, now);
     return {
       key: pr.key, title: pr.title, author: pr.author, url: pr.html_url || "", group: O.groupOf(pr), state: O.stateLabel(pr),
       stateId: O.stateOf(pr), terminal: O.isTerminal(pr),
@@ -142,6 +143,10 @@
       findings: !pr.last_verdict ? "" : pr.blocking_count || pr.nit_count ? O.findings(pr.blocking_count, pr.nit_count) : "No findings",
       lastReview: pr.last_review_at ? O.ago(pr.last_review_at, now) : "never", engine: pr.engine || "", summary: pr.summary || "",
       reviewable: canReview(pr), skipNote: O.skipNote(pr),
+      // Why the last review run failed (status `last_failure`): the kind's
+      // name under the pill, the daemon's message as its tooltip. "" when it
+      // did not fail, and for an older daemon.
+      failure: failure ? failure.title : "", failureDetail: failure ? [failure.message, O.failureMeta(failure)].filter(Boolean).join(" \u00b7 ") : "",
     };
   }
 
@@ -200,7 +205,7 @@
         pickNote.className = "inline-note ok";
         pickNote.textContent = reviewNote(result);
         target.value = view.pick = "";
-        live.refresh();
+        O.bump(app, live);
       }, function (error) {
         pickNote.className = "inline-note error";
         pickNote.textContent = errorText(error);
@@ -245,7 +250,7 @@
     // link to the PR's own page (pages-pr.js).
     function detail(pr, r) {
       const facts = [r.verdict ? "Last verdict: " + r.verdict + (r.findings ? " (" + r.findings + ")" : "") : "Not reviewed yet",
-        "Last review: " + r.lastReview, r.engine ? "Engine: " + r.engine : null, r.author ? "Author: " + r.author : null,
+        "Last review: " + r.lastReview, r.failure ? "Last run failed: " + r.failure : null, r.engine ? "Engine: " + r.engine : null, r.author ? "Author: " + r.author : null,
         r.summary || null].filter(Boolean);
       return el("div", { class: "pr-detail", id: "pr-detail-" + pr.key.replace(/[^A-Za-z0-9_-]/g, "_") }, [
         briefs.card(pr),
@@ -254,22 +259,27 @@
       ]);
     }
 
+    // A row's note (overview.js makeNote): timestamped, so draw() can drop
+    // an ok / neutral one once it is old news. `busy` marks a call in flight.
+    function setNote(pr, kind, text, busy) { view.notes[pr.key] = O.makeNote(kind, text, pr, Date.now(), busy); }
+
     function send(pr, req) {
-      view.notes[pr.key] = { kind: "", text: "Requesting…" };
+      setNote(pr, "", "Requesting…", true);
       draw();
       bridge.call("review.request", req).then(function (result) {
-        view.notes[pr.key] = { kind: "ok", text: reviewNote(result) };
+        setNote(pr, "ok", reviewNote(result));
         draw();
-        live.refresh();
+        // The daemon starts the run a moment later: refresh now and again.
+        O.bump(app, live);
       }, function (error) {
-        view.notes[pr.key] = { kind: "error", text: errorText(error) };
+        setNote(pr, "error", errorText(error));
         draw();
       });
     }
 
     function run(pr, action, opts) {
       const req = reviewRequest(action, pr, opts);
-      view.notes[pr.key] = { kind: "", text: "Requesting…" };
+      setNote(pr, "", "Requesting…", true);
       if (action === "prompt") view.prompt = null;
       view.confirm = null;
       draw();
@@ -278,20 +288,20 @@
         view.confirm = { key: pr.key, req: req, answer: answer };
         draw();
       }, function (r) { send(pr, r); }, function (error) {
-        view.notes[pr.key] = { kind: "error", text: errorText(error) };
+        setNote(pr, "error", errorText(error));
         draw();
       });
     }
 
     // Review Chat: PRX.app opens a terminal running `prx chat <key>`.
     function openChat(pr) {
-      view.notes[pr.key] = { kind: "", text: "Opening Review Chat…" };
+      setNote(pr, "", "Opening Review Chat…", true);
       draw();
       bridge.call("app.review_chat.open", { key: pr.key }).then(function () {
-        view.notes[pr.key] = { kind: "ok", text: "Review Chat opened in Terminal." };
+        setNote(pr, "ok", "Review Chat opened in Terminal.");
         draw();
       }, function (error) {
-        view.notes[pr.key] = { kind: "error", text: error.message };
+        setNote(pr, "error", error.message);
         draw();
       });
     }
@@ -371,6 +381,9 @@
         return;
       }
       const now = Date.now();
+      // Notes do not pile up: an ok / neutral one goes after a while or once
+      // the PR's last review or failure changed; errors stay.
+      all.forEach(function (pr) { if (O.noteExpired(view.notes[pr.key], pr, now)) delete view.notes[pr.key]; });
       const head = el("tr", {}, COLUMNS.map(function (c) {
         const active = view.sort.column === c[0];
         return el("th", { scope: "col", class: c[0] === "created" ? "num" : null,
@@ -385,11 +398,14 @@
         const detailId = "pr-detail-" + pr.key.replace(/[^A-Za-z0-9_-]/g, "_");
         body.append(el("tr", { class: "pr-row" + (r.terminal ? " terminal" : "") + (open ? " open" : "") }, [
           el("td", { class: "state-cell" }, [O.pill(UI, r.stateId, r.state), r.findings ? el("span", { class: "sub", text: r.findings }) : null,
-            r.skipNote ? el("span", { class: "sub skip-note", text: r.skipNote }) : null]),
+            r.skipNote ? el("span", { class: "sub skip-note", text: r.skipNote }) : null,
+            r.failure ? el("span", { class: "sub failure-note", title: r.failureDetail || null, text: r.failure }) : null]),
           el("td", {}, [el("div", { class: "pr-cell" }, [
             el("button", { type: "button", class: "row-open", title: r.title, "aria-expanded": open ? "true" : "false", "aria-controls": detailId,
               onclick: function () { view.open = open ? null : pr.key; draw(); }, text: r.title }),
             el("span", { class: "pr-meta" }, [el("span", { class: "mono", text: r.key }), r.author ? el("span", { text: "· " + r.author }) : null]),
+            // Why the last run failed, on one line (the tooltip has all of it).
+            r.failureDetail ? el("span", { class: "pr-meta failure-detail", title: r.failureDetail }, [el("span", { text: r.failureDetail })]) : null,
           ])]),
           el("td", { class: "num", text: r.age }),
           el("td", { text: r.lastReview }),
@@ -406,7 +422,7 @@
         if (ask) {
           body.append(el("tr", { class: "detail-row" }, [el("td", { colspan: COLUMNS.length + 1 }, [confirmBox(ask.answer, function () {
             view.confirm = null;
-            view.notes[pr.key] = { kind: "", text: "Not reviewed." };
+            setNote(pr, "", "Not reviewed.");
             draw();
           }, function () {
             view.confirm = null;
@@ -442,10 +458,10 @@
       status = value;
       if (values[1]) config = values[1];
       briefs.update(value);
-      // Don't rebuild under the user's hands (the prompt form, a select, an
-      // open action menu).
-      const active = document.activeElement;
-      if (active && tableBox.contains(active) && (/^(INPUT|TEXTAREA)$/.test(active.tagName) || active.closest(".menu-anchor, .select"))) return;
+      // Don't rebuild under the user's hands (the prompt form, an open
+      // select or action menu). A closed menu's trigger keeps the focus and
+      // does not count (overview.js busyUnder).
+      if (O.busyUnder(tableBox)) return;
       draw();
     });
     live.refresh();

@@ -56,8 +56,11 @@
     }
   }
 
-  // model.rs attention_count: changes requested + reviews in flight.
-  function needsAttention(pr) { return pr.state === "reviewed_changes_requested" || pr.state === "in_review"; }
+  // model.rs attention_count: changes requested + reviews in flight, and
+  // (the window's addition) a PR whose last review run failed.
+  function needsAttention(pr) {
+    return pr.state === "reviewed_changes_requested" || pr.state === "in_review" || stateOf(pr) === "failed";
+  }
 
   function groupLabel(id) {
     const group = GROUPS.find(function (g) { return g[0] === id; });
@@ -65,10 +68,11 @@
   }
 
   // A PR's display state: the lifecycle state, split by the agent's verdict
-  // (ready for approval, approved, commented).
+  // (ready for approval, approved, commented). A pending PR whose most
+  // recent review run failed (status `last_failure`) is "failed".
   function stateOf(pr) {
     switch (pr.state) {
-      case "pending": return "needs_review";
+      case "pending": return hasFailure(pr) ? "failed" : "needs_review";
       case "in_review": return "in_review";
       case "reviewed_approved":
         if (readyForApproval(pr)) return "ready";
@@ -100,6 +104,76 @@
     const detail = pr && typeof pr.skip_detail === "string" ? pr.skip_detail.trim() : "";
     if (!detail) return "";
     return pr.state === "skipped" ? detail : "Review skipped \u2014 " + detail;
+  }
+
+  // ---- failed review runs (status `last_failure`, history `review_failed`) --
+
+  // What each failure kind (src side: engine_not_found, …) is called.
+  const FAILURE_LABELS = {
+    engine_not_found: "Engine not found",
+    engine_timeout: "Engine timed out",
+    engine_failed: "Engine failed",
+    invalid_manifest: "Invalid review output",
+    engine_config: "Engine misconfigured",
+    api_key_missing: "API key missing",
+    llm_api: "LLM API error",
+    github_read: "Couldn't read from GitHub",
+    github_post: "Couldn't post to GitHub",
+    internal: "Internal error",
+  };
+
+  function failureLabel(kind) {
+    return (typeof kind === "string" && Object.prototype.hasOwnProperty.call(FAILURE_LABELS, kind) && FAILURE_LABELS[kind]) || "Review failed";
+  }
+
+  function hasFailure(pr) { return !!(pr && pr.last_failure && typeof pr.last_failure === "object"); }
+
+  // Why a PR's most recent review run failed: {kind, title, message, at,
+  // when, engine, attempts}, or null when it did not fail (or the daemon is
+  // older and sends no `last_failure`). `message` is shown as text only.
+  function failureNote(pr, now) {
+    if (!hasFailure(pr)) return null;
+    const f = pr.last_failure;
+    const text = function (v) { return typeof v === "string" ? v.trim() : ""; };
+    const attempts = Number(pr.review_attempts);
+    return {
+      kind: text(f.kind) || "unknown", title: failureLabel(f.kind), message: text(f.message), at: text(f.at) || null,
+      when: ago(f.at, now === undefined ? Date.now() : now), engine: text(f.engine), attempts: attempts > 0 ? Math.floor(attempts) : 0,
+    };
+  }
+
+  // The failure to show for a PR right now: none while a new run is in
+  // flight (it may be the retry).
+  function shownFailure(pr, now) { return pr && pr.state !== "in_review" ? failureNote(pr, now) : null; }
+
+  // "claude · 5m ago · 2 attempts" (only what is known).
+  function failureMeta(note) {
+    if (!note) return "";
+    return [note.engine, note.when, note.attempts ? formatCount(note.attempts, "attempt") : ""].filter(Boolean).join(" · ");
+  }
+
+  // ---- row notes ("Queued acme/api#1.") -----------------------------------
+
+  const NOTE_TTL = 30000;
+
+  // What a note is tied to: the PR's last review and last failure. Once
+  // either changes, the note ("Queued …") is old news.
+  function noteStamp(pr) {
+    return ((pr && pr.last_review_at) || "") + "|" + ((pr && pr.last_failure && pr.last_failure.at) || "");
+  }
+
+  // A note under a PR's actions: {kind: "" | "ok" | "error", text, at,
+  // stamp, busy}. `busy` marks a call in flight.
+  function makeNote(kind, text, pr, now, busy) {
+    return { kind: kind || "", text: text, at: now === undefined ? Date.now() : now, stamp: noteStamp(pr), busy: !!busy };
+  }
+
+  // Whether a note has had its time: an ok / neutral one after NOTE_TTL or
+  // once the PR's last review or failure changed. Errors stay until
+  // dismissed, and so does a call in flight.
+  function noteExpired(note, pr, now) {
+    if (!note || note.kind === "error" || note.busy || typeof note.at !== "number") return false;
+    return now - note.at >= NOTE_TTL || (note.stamp !== undefined && note.stamp !== noteStamp(pr));
   }
 
   function verdictLabel(verdict) { return verdict ? VERDICT_LABELS[verdict] || verdict : ""; }
@@ -233,6 +307,8 @@
     switch (e.event) {
       case "review_completed": return verdictLabel(e.verdict) + " · " + findings(e.blocking_count, e.nit_count);
       case "review_skipped": return "Skipped: " + e.reason;
+      // The kind's name when the daemon recorded one ("Engine timed out").
+      case "review_failed": return e.kind ? failureLabel(e.kind) : eventLabel(e.event);
       case "brief": return e.brief ? "Brief written" : "Brief failed";
       default: return eventLabel(e.event);
     }
@@ -247,7 +323,48 @@
 
   function isOffline(error) { return !!error && error.kind === "offline"; }
 
+  // Why a `review_failed` history entry failed: {title, reason}. `reason`
+  // is "" for an entry written by an older daemon.
+  function entryFailure(e) {
+    return { title: failureLabel(e && e.kind), reason: e && typeof e.reason === "string" ? e.reason.trim() : "" };
+  }
+
   // ---- window-only helpers ---------------------------------------------
+
+  // Whether the user's hands are on something under `node`, so a poll must
+  // not rebuild it: a focused text field, or focus inside an open action
+  // menu or dropdown (form.js menuButton / select). A closed menu's trigger
+  // keeps the focus after a pick; that alone does not count, or the page
+  // would never redraw again. `active` defaults to document.activeElement.
+  function busyUnder(node, active) {
+    if (active === undefined) active = typeof document !== "undefined" ? document.activeElement : null;
+    if (!node || !active || !node.contains(active)) return false;
+    if (/^(INPUT|TEXTAREA)$/.test(active.tagName)) return true;
+    const wrap = active.closest ? active.closest(".menu-anchor, .select") : null;
+    if (!wrap) return false;
+    return Array.prototype.some.call(wrap.querySelectorAll("[aria-expanded]"), function (n) { return n.getAttribute("aria-expanded") === "true"; });
+  }
+
+  // After a change the daemon acts on a moment later (a review request):
+  // the shell's app.bump() refreshes now and again shortly after; an older
+  // shell has none, so refresh once.
+  function bump(app, live) {
+    if (app && typeof app.bump === "function") return app.bump();
+    return live ? live.refresh() : undefined;
+  }
+
+  // Why a review run failed, as an error banner: the kind's name, the
+  // message (text only), engine · when · attempts, then `actions`.
+  function failureBanner(UI, note, actions) {
+    const meta = failureMeta(note);
+    return UI.el("div", { class: "banner error failure-note", role: "alert" }, [UI.icon("alert"),
+      UI.el("p", { class: "banner-text" }, [
+        UI.el("strong", { text: note.title + (note.message ? ". " : "") }),
+        note.message ? UI.el("span", { class: "failure-message", text: note.message }) : null,
+        meta ? UI.el("span", { class: "muted failure-meta", text: " \u00b7 " + meta }) : null,
+      ]),
+    ].concat(actions || []));
+  }
 
   // The "daemon offline" state every Overview page shows instead of data.
   function offline(UI, retry) {
@@ -461,6 +578,9 @@
     PAUSE_CHOICES: PAUSE_CHOICES, pauseErrorText: pauseErrorText, pauseControls: pauseControls,
     needsConfirmation: needsConfirmation, confirmLines: confirmLines, confirmCost: confirmCost,
     reviewPreflight: reviewPreflight, confirmBox: confirmBox, FAILING_AFTER: FAILING_AFTER,
+    FAILURE_LABELS: FAILURE_LABELS, failureLabel: failureLabel, failureNote: failureNote, shownFailure: shownFailure, failureMeta: failureMeta,
+    entryFailure: entryFailure, failureBanner: failureBanner, busyUnder: busyUnder, bump: bump,
+    NOTE_TTL: NOTE_TTL, noteStamp: noteStamp, makeNote: makeNote, noteExpired: noteExpired,
   };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else root.prxOverview = Object.freeze(api);

@@ -128,7 +128,9 @@
       bridge.call("brief.request", { key: pr.key }).then(function () {
         if (locals[pr.key]) locals[pr.key] = accepted(locals[pr.key]);
         redraw();
-        refresh();
+        // The brief lands a little later: refresh now and over the next
+        // seconds (app.bump), not once.
+        if (app.bump) app.bump(); else refresh();
       }, function (error) {
         locals[pr.key] = rejected(locals[pr.key] || start(pr), O.isOffline(error) ? "the PRX daemon is not running." : error.message);
         redraw();

@@ -457,6 +457,45 @@ impl ProcessOutput {
     }
 }
 
+/// How long the output readers may keep reading after the agent has exited.
+const OUTPUT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// One output stream of a running agent, filled as it is read, so what has
+/// arrived can be taken without waiting for the pipe to close.
+type OutputBuffer = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
+
+/// Read `pipe` to its end on a task of its own, into the returned buffer.
+fn drain_pipe<R>(pipe: Option<R>) -> (OutputBuffer, tokio::task::JoinHandle<()>)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    let buffer = OutputBuffer::default();
+    let sink = buffer.clone();
+    let task = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let Some(mut pipe) = pipe else {
+            return;
+        };
+        let mut chunk = vec![0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut out = sink.lock().unwrap_or_else(|p| p.into_inner());
+                    out.extend_from_slice(&chunk[..n]);
+                }
+            }
+        }
+    });
+    (buffer, task)
+}
+
+/// What a [`drain_pipe`] reader has collected so far, as text.
+fn collected_output(buffer: &OutputBuffer) -> String {
+    let bytes = buffer.lock().unwrap_or_else(|p| p.into_inner());
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 /// Spawn `invocation` with the prompt (argv substitution or stdin), the
 /// given extra env, and a wall-clock `timeout_secs` enforced with kill.
 async fn run_process(
@@ -525,24 +564,8 @@ async fn run_process(
 
     // Drain stdout/stderr concurrently so a chatty agent cannot deadlock
     // on full pipes while we wait.
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let stdout_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut p) = stdout_pipe {
-            use tokio::io::AsyncReadExt;
-            let _ = p.read_to_end(&mut buf).await;
-        }
-        buf
-    });
-    let stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut p) = stderr_pipe {
-            use tokio::io::AsyncReadExt;
-            let _ = p.read_to_end(&mut buf).await;
-        }
-        buf
-    });
+    let (stdout_buf, mut stdout_task) = drain_pipe(child.stdout.take());
+    let (stderr_buf, mut stderr_task) = drain_pipe(child.stderr.take());
 
     let status = match tokio::time::timeout(
         std::time::Duration::from_secs(timeout_secs),
@@ -570,12 +593,27 @@ async fn run_process(
         }
     };
 
-    let stdout = String::from_utf8_lossy(&stdout_task.await.unwrap_or_default()).into_owned();
-    let stderr = String::from_utf8_lossy(&stderr_task.await.unwrap_or_default()).into_owned();
+    // The agent has exited, but a process it left behind may still hold the
+    // pipes open, and then they never reach end-of-file. The readers get a
+    // short grace to pick up what is already in the pipes; after it the run
+    // goes on with the output read so far.
+    let drained = tokio::time::timeout(OUTPUT_GRACE, async {
+        let _ = (&mut stdout_task).await;
+        let _ = (&mut stderr_task).await;
+    })
+    .await;
+    if drained.is_err() {
+        tracing::debug!(
+            "{command_label}: output pipes still open {}s after exit; not waiting for them",
+            OUTPUT_GRACE.as_secs()
+        );
+        stdout_task.abort();
+        stderr_task.abort();
+    }
 
     Ok(ProcessOutput {
-        stdout,
-        stderr,
+        stdout: collected_output(&stdout_buf),
+        stderr: collected_output(&stderr_buf),
         success: status.success(),
         command_label,
     })
@@ -829,6 +867,7 @@ pub(crate) fn test_pr() -> PrRecord {
         review_session_info: None,
         last_manifest: None,
         review_attempts: 0,
+        last_failure: None,
         diff_too_large: false,
         skip_detail: None,
         human_approved_at: None,
@@ -1200,6 +1239,29 @@ mod tests {
             .unwrap();
         assert_eq!(text.text, "summary of: the PR");
         assert_eq!(text.usage, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An agent that exits but leaves a background process holding its
+    /// stdout and stderr does not hold the run open: the pipes never reach
+    /// end-of-file, so the output read so far is used after a short grace.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lingering_child_of_the_agent_does_not_hold_the_run_open() {
+        let dir = std::env::temp_dir().join(format!("prx-agent-linger-{}", std::process::id()));
+        let agent = script(&dir, "echo \"summary of: $1\"\nsleep 30 &\nexit 0\n");
+        let repo = repo_for(&agent, false);
+        let started = std::time::Instant::now();
+        let text = EngineAdapter::<ReqwestTransport>::default()
+            .run_prompt(&repo.resolved_engine, "the PR", 60)
+            .await
+            .unwrap();
+        assert_eq!(text.text, "summary of: the PR");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(20),
+            "waited {elapsed:?} for pipes held by a background process"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

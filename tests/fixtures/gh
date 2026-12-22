@@ -8,7 +8,7 @@
 #                        <org>_<repo>#<n>.state  -> text OPEN|MERGED|CLOSED for
 #                           `gh pr view <n> -R org/repo --json state`
 #                        <org>_<repo>#<n>.detail.json -> JSON printed for
-#                           `gh pr view <n> -R org/repo --json files,additions,deletions,commits`
+#                           `gh pr view <n> -R org/repo --json files,additions,deletions,commits,headRefOid,changedFiles`
 #                        <org>_<repo>#<n>.pr.json -> one PR object (the list
 #                           fields, no `state`) for `gh pr view <n> -R org/repo
 #                           --json <list fields>,state`; `state` is spliced in
@@ -192,6 +192,16 @@ if [ "${1:-}" = "pr" ]; then
 
   if [ "$sub" = "view" ]; then
     case "$fields" in
+      *additions*)
+        # Diff stats (files,additions,deletions,commits,headRefOid,changedFiles).
+        # Checked first: this field set names headRefOid too.
+        f="${FAKE_GH_DIR:-}/${org}_${name}#${number}.detail.json"
+        if [ -f "$f" ]; then
+          cat "$f"
+        else
+          echo '{"files":[],"additions":0,"deletions":0,"commits":[]}'
+        fi
+        ;;
       *headRefOid*)
         f="${FAKE_GH_DIR:-}/${org}_${name}#${number}.pr.json"
         if [ ! -f "$f" ]; then
@@ -215,14 +225,6 @@ if [ "${1:-}" = "pr" ]; then
           cat "$f"
         else
           echo '{"title":"","body":"","author":{"login":""},"files":[]}'
-        fi
-        ;;
-      *files*)
-        f="${FAKE_GH_DIR:-}/${org}_${name}#${number}.detail.json"
-        if [ -f "$f" ]; then
-          cat "$f"
-        else
-          echo '{"files":[],"additions":0,"deletions":0,"commits":[]}'
         fi
         ;;
       *)

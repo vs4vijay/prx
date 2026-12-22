@@ -62,7 +62,7 @@ use std::error::Error;
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use muda::accelerator::{Accelerator, Code, Modifiers};
 use muda::{
@@ -150,8 +150,8 @@ struct App {
     /// The currently rendered menu model (last poll outcome).
     model: MenuModel,
     /// The last action outcome, rendered as a disabled info line until the
-    /// next action replaces it.
-    message: Option<String>,
+    /// next action replaces it or it expires ([`model::MESSAGE_TTL`]).
+    message: model::MessageLine,
     /// The icon currently on the tray and the appearance it was rendered
     /// for (regenerate only when either changes).
     icon_state: IconState,
@@ -199,7 +199,7 @@ impl App {
             // No daemon answer yet: start offline; the first poll (immediate)
             // corrects it within moments.
             model: model::offline_model(),
-            message: None,
+            message: model::MessageLine::default(),
             icon_state: IconState::Offline,
             icon_appearance: Appearance::Light,
             icon_title: None,
@@ -220,8 +220,8 @@ impl App {
 
     /// The current model with the pending action message applied.
     fn current_model(&self) -> MenuModel {
-        match &self.message {
-            Some(message) => self.model.clone().with_message(message.clone()),
+        match self.message.text() {
+            Some(message) => self.model.clone().with_message(message),
             None => self.model.clone(),
         }
     }
@@ -281,16 +281,29 @@ impl App {
     /// Apply a poll outcome: rebuild the model, log it, swap the menu and
     /// the icon. This is the single place the shell's polled state changes.
     fn apply_poll_outcome(&mut self, outcome: &PollOutcome) {
-        self.snapshot = match outcome {
+        let mut next = match outcome {
             PollOutcome::Up(snapshot) => Some((**snapshot).clone()),
             PollOutcome::Down(_) => None,
         };
+        // A failed `GET /history` is not an empty history: the menu keeps
+        // the entries it had, and the bell is not fed (below).
+        if let Some(snapshot) = &mut next {
+            snapshot.keep_history_of(self.snapshot.as_ref());
+        }
+        // What an open window shows changed, or the daemon went away or
+        // came back: it is told once the menu is rebuilt (below).
+        let window_stale = poller::snapshot_differs(self.snapshot.as_ref(), next.as_ref());
+        self.snapshot = next;
         if let Some(snapshot) = &self.snapshot {
-            self.bell.update(
-                &snapshot.history,
+            self.bell.update_loaded(
+                snapshot.loaded_history(),
                 &snapshot.status.prs,
                 snapshot.menubar_bell,
             );
+        }
+        // An old action outcome leaves the header.
+        if self.message.expire(Instant::now()) {
+            eprintln!("prx-menubar: message line expired");
         }
         // Opens from banners and window links, queued off the main thread.
         for key in bell::take_pending() {
@@ -307,6 +320,11 @@ impl App {
         if let Some(snapshot) = self.snapshot.as_ref().filter(|s| s.config_changed) {
             self.settings
                 .config_changed(snapshot.status.config_state.config_revision);
+        }
+        // A PR, the history, or the pause changed (or the daemon went away
+        // or came back): an open window re-fetches the page it shows.
+        if window_stale {
+            self.settings.state_changed();
         }
     }
 
@@ -412,9 +430,18 @@ impl App {
         let mtm = MainThreadMarker::new().expect("main-loop messages apply on the main thread");
         let spec = panel_spec(self.snapshot.as_ref(), key);
         let label = spec.target.clone().unwrap_or_else(|| "a PR".into());
-        match review_panel::ask(mtm, &spec).and_then(|result| result.into_request()) {
-            Some((target, overrides)) => self.actions.dispatch_review(&target, overrides),
-            None => eprintln!("prx-menubar: review panel cancelled for {label}"),
+        match review_panel::panel_outcome(review_panel::ask(mtm, &spec)) {
+            review_panel::PanelOutcome::Request(target, overrides) => {
+                self.actions.dispatch_review(&target, overrides)
+            }
+            // "Review" with no reference: say that nothing was sent, or it
+            // looks as if a review had started.
+            review_panel::PanelOutcome::Empty => {
+                self.apply_action_message(review_panel::EMPTY_REFERENCE_MESSAGE.to_string())
+            }
+            review_panel::PanelOutcome::Cancelled => {
+                eprintln!("prx-menubar: review panel cancelled for {label}")
+            }
         }
     }
 
@@ -454,7 +481,7 @@ impl App {
     /// follows via the poller nudge the action already sent).
     fn apply_action_message(&mut self, line: String) {
         eprintln!("prx-menubar: {line}");
-        self.message = Some(line);
+        self.message.set(line, Instant::now());
         self.swap_menu();
     }
 
@@ -895,6 +922,12 @@ fn main() -> ExitCode {
     )
     .with_review_confirmer(Arc::new(move |pending| {
         confirm_sender.send(Msg::ConfirmReview(pending));
+    }))
+    // A review / approve / block that fails also raises a banner: the menu
+    // closed with the click, and its message line shows only on reopening.
+    // Raised from the action's background thread, like the poller's.
+    .with_failure_notifier(Arc::new(|banner: banners::Banner| {
+        banners::deliver_unless_disabled(&banner);
     }));
 
     // A3: attach to a running daemon, else spawn and supervise the bundled
@@ -926,6 +959,12 @@ fn main() -> ExitCode {
     // A7: PRX.app posts its own banners (sender "PRX"). Installed before
     // the run loop so a banner click that launched the app is delivered;
     // asks for permission once. None for a bare binary (fallback path).
+    // A click on a failed review's banner opens the PR's page in the window
+    // (queued for the main loop; the click arrives on any thread).
+    let click_sender = sender.clone();
+    notify_center::set_window_opener(Box::new(move |page| {
+        click_sender.send(Msg::OpenWindow(page));
+    }));
     let _notification_delegate = notify_center::init();
 
     let settings = settings::Settings::new(mtm, poller.clone());

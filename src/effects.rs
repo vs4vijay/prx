@@ -153,7 +153,16 @@ fn notification_text(rec: &PrRecord, event: NotifyEvent) -> (String, String) {
         NotifyEvent::ReReviewTriggered => format!("{key}: re-review triggered"),
         NotifyEvent::Merged => format!("{key} merged"),
         NotifyEvent::Closed => format!("{key} closed"),
-        NotifyEvent::Failure => format!("{key}: review failed — check agent and logs"),
+        // Why it failed, from the record the failure was just stored on
+        // (already sanitised; cut again to fit a banner). The text travels
+        // as a notifier argument, never as script source.
+        NotifyEvent::Failure => match &rec.last_failure {
+            Some(failure) if !failure.message.is_empty() => format!(
+                "{key}: review failed — {}",
+                crate::health::truncate_chars(&failure.message, crate::failure::BANNER_MAX_CHARS)
+            ),
+            _ => format!("{key}: review failed — check agent and logs"),
+        },
         // The skip's own words: `draft`, the matched rule, or the size
         // against the cap.
         NotifyEvent::Skipped => match rec.skip_text() {
@@ -213,6 +222,7 @@ mod tests {
             review_session_info: None,
             last_manifest: None,
             review_attempts: 0,
+            last_failure: None,
             diff_too_large: false,
             skip_detail: None,
             human_approved_at: None,
@@ -376,6 +386,38 @@ mod tests {
                 "o/r#7 merged"
             ]
         );
+    }
+
+    /// A failure banner says why, in at most a banner's worth of text; a
+    /// record with no stored failure keeps the generic line.
+    #[test]
+    fn failure_banner_carries_the_reason_cut_to_banner_length() {
+        let mut pr = rec("o/r");
+        let (_, generic) = notification_text(&pr, NotifyEvent::Failure);
+        assert_eq!(
+            generic,
+            "o/r#7: review failed \u{2014} check agent and logs"
+        );
+
+        pr.last_failure = Some(crate::state::ReviewFailure {
+            at: Utc::now(),
+            kind: crate::failure::FailureKind::EngineTimeout,
+            message: "agent timed out after 600s: claude".into(),
+            engine: Some("claude".into()),
+        });
+        let (_, body) = notification_text(&pr, NotifyEvent::Failure);
+        assert_eq!(
+            body,
+            "o/r#7: review failed \u{2014} agent timed out after 600s: claude"
+        );
+
+        let long = "é".repeat(400);
+        pr.last_failure.as_mut().unwrap().message = long;
+        let (_, body) = notification_text(&pr, NotifyEvent::Failure);
+        let prefix = "o/r#7: review failed \u{2014} ";
+        let message = body.strip_prefix(prefix).expect("prefix");
+        assert_eq!(message.chars().count(), crate::failure::BANNER_MAX_CHARS);
+        assert!(message.ends_with('\u{2026}'), "{message}");
     }
 
     /// Spec §3.6: what each event says. An approved verdict is worded as a

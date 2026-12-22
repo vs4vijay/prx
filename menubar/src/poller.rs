@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use prx::history::HistoryEntry;
 use prx::ipc::{DaemonClient, StatusResponse};
 
@@ -48,12 +49,73 @@ pub const HISTORY_LIMIT: usize = 10;
 pub struct Snapshot {
     pub status: StatusResponse,
     pub history: Vec<HistoryEntry>,
+    /// Whether `GET /history` answered at this poll. When it did not,
+    /// `history` is empty and says nothing: the app keeps the previous
+    /// poll's entries ([`Snapshot::keep_history_of`]) and neither the bell
+    /// nor the banners look at it ([`Snapshot::loaded_history`]).
+    pub history_ok: bool,
     /// `defaults.notifications.menubar_bell` from the config file at this
     /// poll (the bell is the app's own feature; the daemon does not report it).
     pub menubar_bell: bool,
     /// The daemon's `config_revision` differs from the previous poll's: the
     /// config changed (by any route). The GUI tells an open window.
     pub config_changed: bool,
+}
+
+impl Snapshot {
+    /// This poll's history when it loaded; `None` when the fetch failed (an
+    /// empty list then would read as "no history yet").
+    pub fn loaded_history(&self) -> Option<&[HistoryEntry]> {
+        self.history_ok.then_some(self.history.as_slice())
+    }
+
+    /// A failed history fetch keeps the entries of `previous` (the last
+    /// poll) on show instead of emptying the History submenu. `history_ok`
+    /// stays `false`: the kept entries are not this poll's news.
+    pub fn keep_history_of(&mut self, previous: Option<&Snapshot>) {
+        if self.history_ok {
+            return;
+        }
+        if let Some(previous) = previous {
+            self.history = previous.history.clone();
+        }
+    }
+}
+
+/// [`window_state`]'s value: the PRs as JSON, the newest history timestamp,
+/// the pause end, the in-flight count, the queue depth.
+type WindowState = (
+    String,
+    Option<DateTime<Utc>>,
+    Option<DateTime<Utc>>,
+    usize,
+    usize,
+);
+
+/// What an open window shows of a poll: the PRs, the newest history entry,
+/// the pause, and the review counts.
+fn window_state(snapshot: &Snapshot) -> WindowState {
+    (
+        // `StatusEntry` has no `PartialEq`; its JSON is what the page reads.
+        serde_json::to_string(&snapshot.status.prs).unwrap_or_default(),
+        snapshot.history.first().map(HistoryEntry::ts),
+        snapshot.status.paused_until,
+        snapshot.status.in_flight,
+        snapshot.status.queue_depth,
+    )
+}
+
+/// Whether an open window should re-fetch its page: the daemon went away or
+/// came back, or the PRs, the newest history entry, the pause, or the
+/// review counts differ between two polls. Call it with the history already
+/// carried over ([`Snapshot::keep_history_of`]), so a failed history fetch
+/// alone is no change.
+pub fn snapshot_differs(previous: Option<&Snapshot>, next: Option<&Snapshot>) -> bool {
+    match (previous, next) {
+        (None, None) => false,
+        (Some(previous), Some(next)) => window_state(previous) != window_state(next),
+        _ => true,
+    }
 }
 
 /// One poll outcome, ready for the GUI thread.
@@ -329,19 +391,25 @@ async fn poll_once(
         if status.prs.len() == 1 { "" } else { "s" },
         status.pid
     );
-    // History rides the same tick (task 4.5): a failure only empties the
-    // submenu, never the status.
-    let history = match client.history(None, HISTORY_LIMIT).await {
+    // History rides the same tick (task 4.5): a failure never fails the
+    // status. It is not an empty history either: `history_ok` says so, the
+    // menu keeps the previous entries, and the bell and the banners skip
+    // this poll (an empty list would prime them as "no history yet" and the
+    // next good poll's backlog would ring as news).
+    let (history, history_ok) = match client.history(None, HISTORY_LIMIT).await {
         // A newer daemon's event this build cannot name decodes as
         // `Unknown`; it has nothing to show.
-        Ok(response) => response
-            .entries
-            .into_iter()
-            .filter(|entry| !matches!(entry, HistoryEntry::Unknown))
-            .collect(),
+        Ok(response) => (
+            response
+                .entries
+                .into_iter()
+                .filter(|entry| !matches!(entry, HistoryEntry::Unknown))
+                .collect(),
+            true,
+        ),
         Err(error) => {
             eprintln!("prx-menubar: GET /history failed: {error:#}");
-            Vec::new()
+            (Vec::new(), false)
         }
     };
     let config_changed = revisions.observe(status.config_state.config_revision);
@@ -353,13 +421,15 @@ async fn poll_once(
     let snapshot = Snapshot {
         status,
         history,
+        history_ok,
         menubar_bell,
         config_changed,
     };
     // Delta-detect NEW history events and raise the banner their configured
     // tier asks for (cold start marks the backlog seen silently; bursts
     // coalesce).
-    let planned = banner_tracker.update(&snapshot.history, notification_config.current());
+    let planned =
+        banner_tracker.update_loaded(snapshot.loaded_history(), notification_config.current());
     if !planned.is_empty() {
         // Click-through honors each repo's effective `browser`: fetched
         // only when a banner is raised.
@@ -452,6 +522,119 @@ mod tests {
             wake_from(Err(RecvTimeoutError::Disconnected), true),
             Wake::Stop
         );
+    }
+
+    fn snapshot(prs: serde_json::Value, history: Vec<HistoryEntry>, history_ok: bool) -> Snapshot {
+        let status: StatusResponse = serde_json::from_value(serde_json::json!({
+            "version": "0", "pid": 1, "uptime_seconds": 0, "in_flight": 0,
+            "queue_depth": 0, "last_poll": {}, "last_state_poll": null,
+            "prs": prs
+        }))
+        .unwrap();
+        Snapshot {
+            status,
+            history,
+            history_ok,
+            menubar_bell: true,
+            config_changed: false,
+        }
+    }
+
+    fn pr(key: &str, state: &str) -> serde_json::Value {
+        serde_json::json!({
+            "key": key, "icon": "", "state": state, "skip_reason": null, "title": "t",
+            "author": "a", "head_branch": "b", "is_draft": false, "last_verdict": null,
+            "blocking_count": 0, "nit_count": 0, "last_review_at": null, "summary": "",
+            "last_review_age": "",
+        })
+    }
+
+    fn merged(seconds: i64) -> HistoryEntry {
+        HistoryEntry::PrMerged {
+            ts: DateTime::<Utc>::from_timestamp(1_800_000_000 + seconds, 0).unwrap(),
+            repo: "o/r".into(),
+            number: 1,
+            title: "t".into(),
+            author: "a".into(),
+        }
+    }
+
+    /// The window is told when the daemon goes away or comes back, and when
+    /// a PR, the newest history entry, or the pause changes; an identical
+    /// poll is no change.
+    #[test]
+    fn snapshot_differs_on_prs_history_pause_and_reachability() {
+        let base = || {
+            snapshot(
+                serde_json::json!([pr("o/r#1", "pending")]),
+                vec![merged(1)],
+                true,
+            )
+        };
+        assert!(!snapshot_differs(None, None));
+        assert!(snapshot_differs(None, Some(&base())));
+        assert!(snapshot_differs(Some(&base()), None));
+        assert!(!snapshot_differs(Some(&base()), Some(&base())));
+
+        let state = snapshot(
+            serde_json::json!([pr("o/r#1", "in_review")]),
+            vec![merged(1)],
+            true,
+        );
+        assert!(snapshot_differs(Some(&base()), Some(&state)));
+        let more = snapshot(
+            serde_json::json!([pr("o/r#1", "pending"), pr("o/r#2", "pending")]),
+            vec![merged(1)],
+            true,
+        );
+        assert!(snapshot_differs(Some(&base()), Some(&more)));
+
+        let newer = snapshot(
+            serde_json::json!([pr("o/r#1", "pending")]),
+            vec![merged(2), merged(1)],
+            true,
+        );
+        assert!(snapshot_differs(Some(&base()), Some(&newer)));
+
+        let mut paused = base();
+        paused.status.paused_until = DateTime::<Utc>::from_timestamp(1_900_000_000, 0);
+        assert!(snapshot_differs(Some(&base()), Some(&paused)));
+        let mut busy = base();
+        busy.status.in_flight = 1;
+        assert!(snapshot_differs(Some(&base()), Some(&busy)));
+    }
+
+    /// A failed `GET /history` is not an empty history: the previous
+    /// entries stay on show, nothing is offered to the bell or the banners,
+    /// and the window sees no change from it.
+    #[test]
+    fn a_failed_history_fetch_keeps_the_previous_entries() {
+        let prs = || serde_json::json!([pr("o/r#1", "pending")]);
+        let good = snapshot(prs(), vec![merged(1)], true);
+        assert_eq!(good.loaded_history().map(<[HistoryEntry]>::len), Some(1));
+
+        let mut failed = snapshot(prs(), Vec::new(), false);
+        assert!(failed.loaded_history().is_none());
+        failed.keep_history_of(Some(&good));
+        assert_eq!(failed.history.len(), 1);
+        assert!(!failed.history_ok);
+        assert!(
+            failed.loaded_history().is_none(),
+            "kept entries are not news"
+        );
+        assert!(!snapshot_differs(Some(&good), Some(&failed)));
+
+        // With nothing before it (first poll), it stays empty and unloaded.
+        let mut first = snapshot(prs(), Vec::new(), false);
+        first.keep_history_of(None);
+        assert!(first.history.is_empty());
+        assert!(first.loaded_history().is_none());
+
+        // A loaded empty history is kept as it is (history was cleared).
+        let mut empty = snapshot(prs(), Vec::new(), true);
+        empty.keep_history_of(Some(&good));
+        assert!(empty.history.is_empty());
+        assert_eq!(empty.loaded_history().map(<[HistoryEntry]>::len), Some(0));
     }
 
     /// End to end on the channel: a `config_changed` from the GUI side

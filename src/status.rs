@@ -16,7 +16,8 @@ use crate::machine::{self, Event, MachineCtx, PrSnapshot};
 use crate::notify::Notifier;
 use crate::paths;
 use crate::state::{
-    Brief, BriefSource, PrRecord, PrState, SkipReason, StateFile, StateStore, Verdict,
+    Brief, BriefSource, PrRecord, PrState, ReviewFailure, SkipReason, StateFile, StateStore,
+    Verdict,
 };
 
 /// One renderable row of the status table / `--json` entry. Serialized
@@ -89,6 +90,35 @@ pub struct StatusEntry {
     /// it "(default)"). Absent from older daemons' payloads.
     #[serde(default)]
     pub engine: Option<String>,
+    /// Why the last review of this PR failed (`PrRecord.last_failure`):
+    /// when, what kind, the sanitised message, and the engine. Present from
+    /// a failed review until a review completes; absent otherwise and from
+    /// older daemons' payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<ReviewFailure>,
+    /// How many reviews of this PR failed in a row
+    /// (`PrRecord.review_attempts`); 0 after a completed review and from
+    /// older daemons' payloads.
+    #[serde(default)]
+    pub review_attempts: u32,
+}
+
+/// How much of a failure message the one-line summary carries, in
+/// characters; the full message is in `last_failure.message`.
+const FAILURE_SUMMARY_CHARS: usize = 80;
+
+/// One line for a failed review: `last review failed: engine timed out:
+/// agent timed out after 600s: claude` (the kind in plain words, then the
+/// message cut short).
+pub fn failure_summary(failure: &ReviewFailure) -> String {
+    let label = failure.kind.label();
+    match failure.message.is_empty() {
+        true => format!("last review failed: {label}"),
+        false => format!(
+            "last review failed: {label}: {}",
+            crate::health::truncate_chars(&failure.message, FAILURE_SUMMARY_CHARS)
+        ),
+    }
 }
 
 fn default_true() -> bool {
@@ -359,6 +389,8 @@ pub fn render_entries(
                 html_url: pr_html_url(&rec.repo, rec.number),
                 human_approved_at: rec.human_approved_at,
                 engine: repo.map(|r| r.engine.clone()),
+                last_failure: rec.last_failure.clone(),
+                review_attempts: rec.review_attempts,
             }
         })
         .collect()
@@ -408,6 +440,11 @@ fn summary_line(rec: &PrRecord, cooldown: &Cooldown, now: DateTime<Utc>) -> Stri
             // narrow and would truncate a trailing note).
             if let Some(why) = rec.skip_text() {
                 return format!("Skipped \u{2014} {why}");
+            }
+            // A failed review is not "ready for review": say that it failed
+            // and why, until a review completes.
+            if let Some(failure) = &rec.last_failure {
+                return failure_summary(failure);
             }
             match machine::cooldown_remaining(rec, cooldown, now) {
                 Some(remaining) => {
@@ -521,6 +558,11 @@ pub fn render_table(entries: &[StatusEntry], last_poll: Option<DateTime<Utc>>) -
             &truncate(&e.summary, SUMMARY_WIDTH - 2),
             &e.last_review_age,
         ));
+        // The VERDICT column is too narrow for a failure reason, so a PR
+        // whose last review failed gets the whole of it on its own line.
+        if let Some(line) = failure_detail(e) {
+            out.push_str(&format!("{}{line}\n", " ".repeat(ICON_WIDTH + 1)));
+        }
     }
     match last_poll {
         Some(at) => out.push_str(&format!(
@@ -530,6 +572,27 @@ pub fn render_table(entries: &[StatusEntry], last_poll: Option<DateTime<Utc>>) -
         None => out.push_str("\nlast poll: never\n"),
     }
     out
+}
+
+/// The line under a table row whose PR's last review failed and has not
+/// been reviewed since: kind, consecutive failures, engine, full message.
+fn failure_detail(entry: &StatusEntry) -> Option<String> {
+    let failure = entry.last_failure.as_ref()?;
+    if entry.state != PrState::Pending {
+        return None;
+    }
+    let mut facts = vec![failure.kind.label().to_string()];
+    if entry.review_attempts > 1 {
+        facts.push(format!("{} failures in a row", entry.review_attempts));
+    }
+    if let Some(engine) = &failure.engine {
+        facts.push(format!("engine {engine}"));
+    }
+    let facts = facts.join(", ");
+    Some(match failure.message.is_empty() {
+        true => format!("last review failed ({facts})"),
+        false => format!("last review failed ({facts}): {}", failure.message),
+    })
 }
 
 /// `s` followed by spaces up to `width` terminal cells (never truncates).
@@ -585,6 +648,7 @@ mod tests {
             review_session_info: None,
             last_manifest: None,
             review_attempts: 0,
+            last_failure: None,
             diff_too_large: false,
             skip_detail: None,
             human_approved_at: None,
@@ -879,6 +943,86 @@ mod tests {
         let mut entries = render_entries(&file, &repos(COOLDOWN_REPOS), at(now));
         assert_eq!(entries.len(), 1);
         entries.remove(0)
+    }
+
+    fn timeout_failure() -> ReviewFailure {
+        ReviewFailure {
+            at: at("2026-09-05T11:00:00Z"),
+            kind: crate::failure::FailureKind::EngineTimeout,
+            message: "agent timed out after 600s: claude".into(),
+            engine: Some("claude".into()),
+        }
+    }
+
+    /// A PR whose last review failed says so, with the kind and the reason,
+    /// instead of "ready for review" or a cooldown; the entry carries the
+    /// failure and the count, and the table prints the whole reason.
+    #[test]
+    fn a_failed_review_is_reported_with_its_reason() {
+        const NOW: &str = "2026-09-05T12:00:00Z";
+        let mut rec = record("o/a", 1, "2026-09-05T10:00:00Z", PrState::Pending);
+        rec.review_attempts = 2;
+        rec.last_failure = Some(timeout_failure());
+        let entry = row_at(rec.clone(), NOW);
+        assert_eq!(
+            entry.summary,
+            "last review failed: engine timed out: agent timed out after 600s: claude"
+        );
+        assert_eq!(entry.last_failure, Some(timeout_failure()));
+        assert_eq!(entry.review_attempts, 2);
+
+        // Still cooling down after the failure: the failure is the news.
+        let mut cooling = rec.clone();
+        cooling.review_anchor_at = Some(at("2026-09-05T11:55:00Z"));
+        assert!(row_at(cooling, NOW)
+            .summary
+            .starts_with("last review failed: engine timed out"));
+
+        // A long message is cut in the one-line summary only.
+        let mut long = rec.clone();
+        long.last_failure.as_mut().unwrap().message = "é".repeat(200);
+        let long = row_at(long, NOW);
+        assert!(long.summary.ends_with('\u{2026}'), "{}", long.summary);
+        assert_eq!(
+            long.last_failure.as_ref().unwrap().message.chars().count(),
+            200
+        );
+
+        let table = render_table(std::slice::from_ref(&entry), None);
+        assert!(
+            table.contains(
+                "\n    last review failed (engine timed out, 2 failures in a row, engine claude): \
+                 agent timed out after 600s: claude\n"
+            ),
+            "{table}"
+        );
+
+        // Wire shape, and an older daemon's payload (neither field).
+        let json = serde_json::to_value(&entry).unwrap();
+        assert_eq!(json["review_attempts"], 2);
+        assert_eq!(
+            json["last_failure"],
+            serde_json::json!({
+                "at": "2026-09-05T11:00:00Z",
+                "kind": "engine_timeout",
+                "message": "agent timed out after 600s: claude",
+                "engine": "claude",
+            })
+        );
+        let mut old = json.clone();
+        old.as_object_mut().unwrap().remove("last_failure");
+        old.as_object_mut().unwrap().remove("review_attempts");
+        let old: StatusEntry = serde_json::from_value(old).unwrap();
+        assert_eq!((old.last_failure, old.review_attempts), (None, 0));
+
+        // No failure: nothing is written and nothing is printed.
+        rec.last_failure = None;
+        rec.review_attempts = 0;
+        let clean = row_at(rec, NOW);
+        assert_eq!(clean.summary, "ready for review");
+        let json = serde_json::to_value(&clean).unwrap();
+        assert!(json.get("last_failure").is_none(), "{json}");
+        assert!(!render_table(&[clean], None).contains("last review failed"));
     }
 
     /// Icon and VERDICT text for every lifecycle state and skip reason.

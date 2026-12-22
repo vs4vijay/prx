@@ -322,3 +322,154 @@ test("prxApp.openPr, the URL and the Pull requests page all switch to a PR", asy
   await w.settle();
   assert.equal(text(w, ".pr-head-meta .mono"), "acme/web#4");
 });
+
+// ---- redraws after the menu, notes that expire, and failed review runs ----------
+
+const tick = (w) => w.intervals.find((i) => i.ms === 10000).run();
+
+test("after the ⋯ menu closes, focus on its trigger does not freeze the page", async () => {
+  let title = "First title";
+  const w = await X.openPr("acme/web#3", { "status.get": () => X.status((s) => { s.prs[2].title = title; }) });
+  const trigger = menu(w).anchor.querySelector("button[aria-haspopup=menu]");
+  trigger.focus();
+  w.fire(trigger, "click");
+  assert.equal(trigger.getAttribute("aria-expanded"), "true");
+  // While it is open the page is left alone.
+  title = "Second title";
+  tick(w);
+  await w.settle();
+  assert.equal(text(w, "h1.pr-title"), "First title");
+  assert.equal(trigger.isConnected, true);
+  // Closed, the focus is back on the trigger: the next poll redraws.
+  w.fire(trigger, "click");
+  assert.equal(w.document.activeElement, trigger);
+  tick(w);
+  await w.settle();
+  assert.equal(text(w, "h1.pr-title"), "Second title");
+});
+
+test("after a review request the page refreshes at once and again shortly after", async () => {
+  const w = await X.openPr("acme/web#6");
+  const before = w.calls("status.get").length;
+  w.fire(act(w, "review"), "click");
+  await w.settle();
+  assert.equal(w.calls("status.get").length, before + 1, "at once");
+  w.runTimers();
+  await w.settle();
+  assert.ok(w.calls("status.get").length > before + 1, "and again");
+});
+
+test("the ok note goes once the PR's review lands; an error note stays", async () => {
+  let reviewed = X.ago(30 * X.MIN);
+  const handlers = { "status.get": () => X.status((s) => { s.prs[5].last_review_at = reviewed; }) };
+  const w = await X.openPr("acme/web#6", handlers);
+  w.fire(act(w, "review"), "click");
+  await w.settle();
+  assert.equal(text(w, ".pr-actions .inline-note span"), "Queued acme/web#6.");
+  tick(w);
+  await w.settle();
+  assert.equal(text(w, ".pr-actions .inline-note span"), "Queued acme/web#6.", "nothing new yet");
+  reviewed = X.ago(0);
+  tick(w);
+  await w.settle();
+  assert.equal(w.page.querySelector(".pr-actions .inline-note"), null);
+
+  reviewed = X.ago(30 * X.MIN);
+  const refused = await X.openPr("acme/web#6", Object.assign({ "review.request": X.failing("acme/web#6 is already being reviewed") }, handlers));
+  refused.fire(act(refused, "review"), "click");
+  await refused.settle();
+  reviewed = X.ago(0);
+  tick(refused);
+  await refused.settle();
+  assert.equal(text(refused, ".pr-actions .inline-note.error span"), "acme/web#6 is already being reviewed");
+});
+
+test("model: a failed run adds Retry review and a fact; nothing without last_failure", () => {
+  const failed = X.failedPr();
+  assert.deepEqual(D.actionsFor(failed, {}).failure, [{ id: "retry", label: "Retry review", disabled: false }]);
+  assert.deepEqual(D.reviewRequest({ id: "retry" }, failed), { target: "acme/api#13" });
+  assert.deepEqual(D.actionsFor(X.pr("a/b#1", "pending"), {}).failure, []);
+  // Nothing to retry on a merged PR, or while a new run is in flight.
+  assert.deepEqual(D.actionsFor(X.failedPr("a/b#2", { state: "merged" }), {}).failure, []);
+  assert.deepEqual(D.actionsFor(X.failedPr("a/b#3", { state: "in_review" }), {}).failure, []);
+  assert.equal(D.detailModel(failed, X.NOW).stateId, "failed");
+  const fact = D.factsFor(failed, X.NOW).find((f) => f.label === "Last review run");
+  assert.deepEqual(fact, { label: "Last review run", value: "Engine timed out · claude · 5m ago · 2 attempts" });
+  assert.equal(D.factsFor(X.pr("a/b#1", "pending"), X.NOW).some((f) => f.label === "Last review run"), false);
+});
+
+test("a failed review run says why, with the engine, when and attempts, and Retry review runs the pre-flight", async () => {
+  const w = await X.openPr("acme/api#13", {
+    "status.get": () => X.status((s) => { s.prs.push(X.failedPr()); }),
+    "history.list": () => ({ entries: [X.failedEntry()] }),
+  });
+  assert.equal(text(w, ".pr-head-meta .state-text"), "Failed");
+  const banner = w.page.querySelector(".failure-note");
+  assert.equal(banner.getAttribute("role"), "alert");
+  assert.ok(banner.classList.contains("error"));
+  assert.equal(banner.querySelector("strong").textContent, "Engine timed out. ");
+  assert.equal(banner.querySelector(".failure-message").textContent, X.FAILURE_MESSAGE);
+  assert.equal(banner.querySelector(".failure-meta").textContent, " · claude · 5m ago · 2 attempts");
+  // The reason replaces the generic pointer to History.
+  assert.equal(withText(w.page, "The last review run failed. See History for details.").length, 0);
+  const facts = w.page.querySelector(".pr-facts-list");
+  const labels = facts.querySelectorAll("dt").map((n) => n.textContent);
+  assert.equal(facts.querySelectorAll("dd")[labels.indexOf("Last review run")].textContent, "Engine timed out · claude · 5m ago · 2 attempts");
+  assert.deepEqual(X.markupIn(w.page), []);
+  assert.deepEqual(X.activeAttributes(w.page), []);
+  // Retry review: the pre-flight, then the request.
+  assert.equal(banner.querySelector("button[data-action=retry]").textContent, "Retry review");
+  w.fire(banner.querySelector("button[data-action=retry]"), "click");
+  await w.settle();
+  assert.deepEqual(w.calls("review.preflight"), [{ target: "acme/api#13" }]);
+  assert.deepEqual(w.calls("review.request"), [{ target: "acme/api#13" }]);
+  assert.equal(text(w, ".pr-actions .inline-note span"), "Queued acme/api#13.");
+
+  // A pre-flight that warns asks first, as for Review.
+  const risky = await X.openPr("acme/api#13", {
+    "status.get": () => X.status((s) => { s.prs.push(X.failedPr()); }),
+    "review.preflight": (p) => X.riskyPreflight(p.target),
+  });
+  risky.fire(risky.page.querySelector(".failure-note button[data-action=retry]"), "click");
+  await risky.settle();
+  assert.deepEqual(risky.calls("review.request"), []);
+  risky.fire(button(risky.page.querySelector(".confirm-box"), "Review anyway"), "click");
+  await risky.settle();
+  assert.deepEqual(risky.calls("review.request"), [{ target: "acme/api#13", confirm: true }]);
+});
+
+test("a failure with only a kind, during a retry, on a merged PR, and from an older daemon", async () => {
+  const open = (change, entries) => X.openPr("acme/api#13", {
+    "status.get": () => X.status((s) => { s.prs.push(X.failedPr("acme/api#13", change)); }),
+    "history.list": () => ({ entries: entries || [] }),
+  });
+  const bare = await open({ last_failure: { kind: "api_key_missing" }, review_attempts: undefined });
+  assert.equal(bare.page.querySelector(".failure-note .banner-text").textContent, "API key missing");
+  // A new run is in flight: the old failure is gone until it ends.
+  const retrying = await open({ state: "in_review" });
+  assert.equal(retrying.page.querySelector(".failure-note"), null);
+  // Merged: the reason, but nothing to retry.
+  const merged = await open({ state: "merged" });
+  assert.equal(merged.page.querySelector(".failure-note strong").textContent, "Engine timed out. ");
+  assert.equal(merged.page.querySelector(".failure-note button"), null);
+  // An older daemon sends no last_failure: the generic line stays.
+  const old = await open({ last_failure: undefined }, [X.failedEntry("acme/api#13", 5 * X.MIN, true)]);
+  assert.equal(old.page.querySelector(".failure-note"), null);
+  assert.ok(withText(old.page, "The last review run failed. See History for details.").length);
+});
+
+test("history unavailable says so under the review, and recovers", async () => {
+  let down = true;
+  const w = await X.openPr("acme/web#6", { "history.list": () => { if (down) throw bridgeError("daemon", "history log unreadable"); return { entries: X.history() }; } });
+  const line = w.page.querySelector(".review-card .history-unavailable");
+  assert.equal(line.textContent, "History unavailable: this shows what the daemon's status has.");
+  assert.equal(w.page.querySelector(".review-card .review-findings").textContent, "2 blocking, 1 nit");
+  down = false;
+  tick(w);
+  await w.settle();
+  assert.equal(w.page.querySelector(".history-unavailable"), null);
+  assert.equal(w.page.querySelectorAll(".review-card li").length, 2);
+  // Never reviewed and no history: the line is there too.
+  const none = await X.openPr("acme/api#1", { "history.list": X.failing("history log unreadable") });
+  assert.equal(none.page.querySelector(".review-card .history-unavailable").textContent, "History unavailable: this shows what the daemon's status has.");
+});

@@ -118,7 +118,7 @@ fn status_syncs_two_repos_through_the_lifecycle() {
     assert_eq!(log.len(), 2, "log: {log:?}");
     assert_eq!(
         log[0],
-        "pr list -R org/one --json number,title,author,headRefName,headRefOid,isDraft,createdAt,url --state open --limit 200"
+        "pr list -R org/one --json number,title,author,headRefName,headRefOid,isDraft,createdAt,url,labels --state open --limit 200"
     );
     assert!(log[1].contains("pr list -R org/two "));
 

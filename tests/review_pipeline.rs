@@ -1,5 +1,5 @@
 //! `prx review` / `prx approve` end-to-end under the fake gh + fake agent:
-//! manifest → inline comments → review body (correct flag), dry-run zero
+//! manifest → review body → inline comments (correct flag), dry-run zero
 //! writes, timeout/invalid-manifest → retry → failure path, diff cap skip,
 //! A22 force vs cooldown semantics, and A12 prompt inheritance.
 
@@ -389,12 +389,30 @@ fn review_agent_timeout_kills_process_retries_once_then_fails() {
     assert_eq!(rec.last_verdict, None);
     assert!(!env.calls().iter().any(|l| l.contains("pr review")));
     assert!(!env.calls().iter().any(|l| l.contains("api repos")));
+    // Why it failed is kept on the record, not only in the log.
+    let failure = rec.last_failure.as_ref().expect("last_failure");
+    assert_eq!(failure.kind, prx::failure::FailureKind::EngineTimeout);
+    assert!(
+        failure.message.contains("timed out after 1s"),
+        "{}",
+        failure.message
+    );
+    assert_eq!(failure.engine.as_deref(), Some("fake"));
 
     let history = env.history();
     assert_eq!(history.len(), 1);
     assert!(matches!(
         &history[0],
         prx::history::HistoryEntry::ReviewFailed { agent: Some(a), .. } if a == "fake"
+    ));
+    // The history entry carries the same kind and reason.
+    assert!(matches!(
+        &history[0],
+        prx::history::HistoryEntry::ReviewFailed {
+            kind: Some(prx::failure::FailureKind::EngineTimeout),
+            reason: Some(reason),
+            ..
+        } if reason == &failure.message
     ));
 }
 
@@ -424,6 +442,10 @@ fn review_invalid_manifest_retries_once_then_fails() {
     let rec = env.state().prs["org/one#1"].clone();
     assert_eq!(rec.state, prx::state::PrState::Pending);
     assert_eq!(rec.review_attempts, 1);
+    assert_eq!(
+        rec.last_failure.as_ref().map(|f| f.kind),
+        Some(prx::failure::FailureKind::InvalidManifest)
+    );
     assert_eq!(env.history().len(), 1);
 
     // A manifest with an unknown verdict is equally invalid.
@@ -1720,11 +1742,16 @@ fn failed_run_records_partial_usage() {
             ..Default::default()
         }
     );
+    // The timeline line says why it failed, then what it cost.
     let out = env.run(&["history"], &[]);
+    let stdout = stdout_of(&out);
+    let line = stdout
+        .lines()
+        .find(|l| l.contains("review failed"))
+        .unwrap_or_else(|| panic!("{stdout}"));
     assert!(
-        stdout_of(&out).contains("review failed · 1.4k in · Usage"),
-        "{}",
-        stdout_of(&out)
+        line.contains("review failed (") && line.contains(") · 1.4k in · Usage"),
+        "{line}"
     );
 
     // The same failure through an agent that reports nothing: unknown.

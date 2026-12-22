@@ -13,15 +13,19 @@ use thiserror::Error;
 const GH_TIMEOUT_SECS: u64 = 30;
 
 /// Fields requested from `gh pr list` (DEV-PLAN Phase 1 contract).
-pub const LIST_FIELDS: &str = "number,title,author,headRefName,headRefOid,isDraft,createdAt,url";
+pub const LIST_FIELDS: &str =
+    "number,title,author,headRefName,headRefOid,isDraft,createdAt,url,labels";
 
 /// Fields requested from `gh pr view` for one PR's poll snapshot plus its
 /// lifecycle (on-demand tracking, design D5): the list fields and `state`.
 pub const VIEW_SNAPSHOT_FIELDS: &str =
-    "number,title,author,headRefName,headRefOid,isDraft,createdAt,url,state";
+    "number,title,author,headRefName,headRefOid,isDraft,createdAt,url,labels,state";
 
-/// Fields requested from `gh pr view` for diff stats + head sha.
-pub const VIEW_DETAIL_FIELDS: &str = "files,additions,deletions,commits";
+/// Fields requested from `gh pr view` for diff stats + head sha. `files` and
+/// `commits` are each capped at 100 entries by gh (commits oldest first), so
+/// the head comes from `headRefOid` and the file count from `changedFiles`;
+/// the two lists stay as the fallback for a gh that reports neither.
+pub const VIEW_DETAIL_FIELDS: &str = "files,additions,deletions,commits,headRefOid,changedFiles";
 
 /// Fields requested from `gh pr view` for an on-demand brief (design B2).
 pub const VIEW_BRIEF_FIELDS: &str = "title,body,author,files";
@@ -62,6 +66,10 @@ pub struct PrSummary {
     pub is_draft: bool,
     pub created_at: DateTime<Utc>,
     pub url: String,
+    /// Label names, for the `skip.labels` rule. Empty when gh reports none
+    /// (and in payloads written before labels were fetched).
+    #[serde(default)]
+    pub labels: Vec<String>,
 }
 
 /// Whether a PR is open, merged, or closed (used when a tracked PR vanishes
@@ -74,15 +82,17 @@ pub enum PrLifecycle {
     Closed,
 }
 
-/// Diff stats for one PR (`gh pr view --json files,additions,deletions,commits`),
+/// Diff stats for one PR (`gh pr view --json` [`VIEW_DETAIL_FIELDS`]),
 /// used for the A14 diff-size cap and for the commit the review anchors to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrDetail {
-    /// Number of files touched by the diff (length of the `files` array).
+    /// Number of files touched by the diff: `changedFiles`, else the length
+    /// of the `files` array (which gh caps at 100).
     pub files_changed: usize,
     pub additions: u64,
     pub deletions: u64,
-    /// Head commit oid (last entry of `commits`), when reported.
+    /// Head commit oid: `headRefOid`, else the last entry of `commits`
+    /// (which gh caps at 100, oldest first), when reported.
     pub head_sha: Option<String>,
 }
 
@@ -680,6 +690,16 @@ struct RawPr {
     is_draft: bool,
     created_at: DateTime<Utc>,
     url: String,
+    /// `null` and a missing field both read as no labels.
+    #[serde(default)]
+    labels: Option<Vec<RawLabel>>,
+}
+
+/// `gh` returns each label as an object; we only keep the name.
+#[derive(Debug, Deserialize)]
+struct RawLabel {
+    #[serde(default)]
+    name: String,
 }
 
 impl RawPr {
@@ -693,6 +713,13 @@ impl RawPr {
             is_draft: self.is_draft,
             created_at: self.created_at,
             url: self.url,
+            labels: self
+                .labels
+                .unwrap_or_default()
+                .into_iter()
+                .map(|l| l.name)
+                .filter(|n| !n.is_empty())
+                .collect(),
         }
     }
 }
@@ -710,8 +737,9 @@ struct RawState {
     state: String,
 }
 
-/// `gh pr view --json files,additions,deletions,commits` response.
+/// `gh pr view --json` [`VIEW_DETAIL_FIELDS`] response.
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawPrDetail {
     #[serde(default)]
     files: Vec<RawFileStat>,
@@ -721,6 +749,10 @@ struct RawPrDetail {
     deletions: u64,
     #[serde(default)]
     commits: Vec<RawCommit>,
+    #[serde(default)]
+    head_ref_oid: Option<String>,
+    #[serde(default)]
+    changed_files: Option<usize>,
 }
 
 /// `gh pr view --json title,body,author,files` response.
@@ -762,10 +794,13 @@ struct RawCommit {
 impl RawPrDetail {
     fn into_detail(self) -> PrDetail {
         PrDetail {
-            files_changed: self.files.len(),
+            files_changed: self.changed_files.unwrap_or(self.files.len()),
             additions: self.additions,
             deletions: self.deletions,
-            head_sha: self.commits.last().map(|c| c.oid.clone()),
+            head_sha: self
+                .head_ref_oid
+                .filter(|oid| !oid.is_empty())
+                .or_else(|| self.commits.last().map(|c| c.oid.clone())),
         }
     }
 }
@@ -1459,6 +1494,78 @@ mod tests {
         assert!(prs[0].is_draft);
         // Offsets normalize to UTC (cooldowns are anchored to this instant).
         assert_eq!(prs[0].created_at.to_rfc3339(), "2026-09-01T08:00:00+00:00");
+    }
+
+    /// Label names are read from the list (the `skip.labels` rule matches on
+    /// them); a missing or null `labels` is no labels.
+    #[tokio::test]
+    async fn labels_are_read_as_names_and_default_to_none() {
+        let json = serde_json::json!([
+            {
+                "number": 1, "title": "t", "author": {"login": "a"},
+                "headRefName": "b", "headRefOid": "abc", "isDraft": false,
+                "createdAt": "2026-09-01T10:00:00Z", "url": "u",
+                "labels": [
+                    {"id": "L1", "name": "wip", "description": "", "color": "ffffff"},
+                    {"name": "do-not-review"}
+                ]
+            },
+            {
+                "number": 2, "title": "t", "author": {"login": "a"},
+                "headRefName": "b", "headRefOid": "abc", "isDraft": false,
+                "createdAt": "2026-09-01T10:00:00Z", "url": "u"
+            },
+            {
+                "number": 3, "title": "t", "author": {"login": "a"},
+                "headRefName": "b", "headRefOid": "abc", "isDraft": false,
+                "createdAt": "2026-09-01T10:00:00Z", "url": "u", "labels": null
+            }
+        ]);
+        let gh = FakeGh::new("list-labels", "cat \"$dir/out.json\"");
+        std::fs::write(gh.dir.join("out.json"), json.to_string()).unwrap();
+        let prs = gh.cli().list_open_prs("org/one").await.unwrap();
+        assert_eq!(prs[0].labels, ["wip", "do-not-review"]);
+        assert!(prs[1].labels.is_empty());
+        assert!(prs[2].labels.is_empty());
+        assert!(LIST_FIELDS.split(',').any(|f| f == "labels"));
+        assert!(VIEW_SNAPSHOT_FIELDS.split(',').any(|f| f == "labels"));
+    }
+
+    /// gh caps `commits` and `files` at 100 entries (commits oldest first),
+    /// so the head is `headRefOid` and the file count `changedFiles`; a
+    /// response without them falls back to the lists.
+    #[test]
+    fn detail_prefers_head_ref_oid_and_changed_files_over_the_capped_lists() {
+        let raw: RawPrDetail = serde_json::from_str(
+            r#"{"files":[{"path":"a"},{"path":"b"}],"additions":5,"deletions":1,
+                "commits":[{"oid":"old1"},{"oid":"commit100"}],
+                "headRefOid":"realhead","changedFiles":250}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            raw.into_detail(),
+            PrDetail {
+                files_changed: 250,
+                additions: 5,
+                deletions: 1,
+                head_sha: Some("realhead".into()),
+            }
+        );
+
+        let old: RawPrDetail = serde_json::from_str(
+            r#"{"files":[{"path":"a"},{"path":"b"}],"additions":5,"deletions":1,
+                "commits":[{"oid":"old1"},{"oid":"last"}]}"#,
+        )
+        .unwrap();
+        let old = old.into_detail();
+        assert_eq!(old.files_changed, 2);
+        assert_eq!(old.head_sha.as_deref(), Some("last"));
+
+        let empty: RawPrDetail = serde_json::from_str(r#"{"headRefOid":""}"#).unwrap();
+        assert_eq!(empty.into_detail().head_sha, None);
+        for field in ["headRefOid", "changedFiles", "commits", "files"] {
+            assert!(VIEW_DETAIL_FIELDS.split(',').any(|f| f == field), "{field}");
+        }
     }
 
     #[tokio::test]

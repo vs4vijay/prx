@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::{AgentAdapter, EngineAdapter, ManifestFinding, ReviewManifest};
 use crate::config::{Config, EffectiveRepo, ResolvedEngine, ReviewMode};
 use crate::effects::{execute_effects, EffectsDeps, EffectsEnrichment};
+pub use crate::failure::{sanitize_failure, FailureKind};
 use crate::github::{Gh, GhCli, GhError, InlineComment, PrBriefView, ReviewFlag};
 use crate::machine::{self, Effect, Event, HistoryEvent, MachineCtx};
 use crate::notify::{CommandNotifier, Notifier, NotifyEvent};
@@ -22,6 +23,41 @@ use crate::prompt;
 use crate::state::{Brief, BriefSource, PrRecord, PrState, StateFile, StateStore, Verdict};
 use crate::status;
 use crate::usage::TokenUsage;
+
+// ----------------------------------------------------------------- failures
+
+/// How much of the first attempt's error a failure reason quotes, in
+/// characters: the retry's error is the one that decided the outcome and
+/// must fit in what is left.
+const FIRST_ATTEMPT_MAX_CHARS: usize = 120;
+
+/// Marks an error from a step that runs before the engine does (reading the
+/// PR from GitHub). Attached as the error's context, so it displays as the
+/// step's description and a caller can find it with
+/// `err.downcast_ref::<PreRunFailure>()`: the daemon records such an error
+/// as a failed review ([`Pipeline::fail_before_run`]) instead of only
+/// logging it. Refusals (skipped, already in review, nothing to review)
+/// carry no marker and are never recorded as failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreRunFailure {
+    pub kind: FailureKind,
+    what: &'static str,
+}
+
+impl PreRunFailure {
+    fn github_read(what: &'static str) -> PreRunFailure {
+        PreRunFailure {
+            kind: FailureKind::GithubRead,
+            what,
+        }
+    }
+}
+
+impl std::fmt::Display for PreRunFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.what)
+    }
+}
 
 // ----------------------------------------------------------------- outcome
 
@@ -361,7 +397,7 @@ impl<G: Gh, A: AgentAdapter, N: Notifier> Pipeline<'_, G, A, N> {
             .gh
             .pr_view(&self.repo.name, rec.number)
             .await
-            .context("failed to fetch PR detail")?;
+            .context(PreRunFailure::github_read("failed to fetch PR detail"))?;
         let diff_lines = detail.additions.saturating_add(detail.deletions);
         let over_cap = crate::preflight::size_text(
             detail.files_changed as u64,
@@ -373,6 +409,15 @@ impl<G: Gh, A: AgentAdapter, N: Notifier> Pipeline<'_, G, A, N> {
         // size in the pre-flight and chose to spend the tokens.
         if let Some(size) = over_cap.filter(|_| !self.confirmed) {
             if self.dry_run {
+                return Ok(ReviewOutcome::SkippedDiffTooLarge {
+                    files_changed: detail.files_changed,
+                    lines: diff_lines,
+                });
+            }
+            // Already held back for this very size: the scheduler offers a
+            // due PR on every poll, and the skip was announced and recorded
+            // the first time. Nothing changed, so nothing is written again.
+            if rec.diff_too_large && rec.skip_detail.as_deref() == Some(size.as_str()) {
                 return Ok(ReviewOutcome::SkippedDiffTooLarge {
                     files_changed: detail.files_changed,
                     lines: diff_lines,
@@ -449,7 +494,7 @@ impl<G: Gh, A: AgentAdapter, N: Notifier> Pipeline<'_, G, A, N> {
                 .gh
                 .pr_diff(&self.repo.name, rec.number)
                 .await
-                .context("failed to fetch PR diff")?;
+                .context(PreRunFailure::github_read("failed to fetch PR diff"))?;
             crate::llm::append_diff(&mut prompt_text, &diff);
         }
         // Design C1: the output contract always comes last — after the
@@ -538,7 +583,12 @@ impl<G: Gh, A: AgentAdapter, N: Notifier> Pipeline<'_, G, A, N> {
         {
             Ok(run) => run,
             Err(first) => {
-                tracing::warn!("{key}: agent attempt 1 failed ({first}); retrying once");
+                // Engine output is untrusted and may be long or echo
+                // secrets: it is sanitised before it reaches the log.
+                tracing::warn!(
+                    "{key}: agent attempt 1 failed ({}); retrying once",
+                    sanitize_failure(&first.to_string())
+                );
                 // The retry always starts a fresh session (design D3).
                 let fresh = PrRecord {
                     review_session: None,
@@ -559,13 +609,23 @@ impl<G: Gh, A: AgentAdapter, N: Notifier> Pipeline<'_, G, A, N> {
                             TokenUsage::combine(first_usage, second.usage().cloned()),
                             None,
                         );
+                        // The last attempt decides the kind; the first
+                        // attempt's text is cut short so the retry's fits.
+                        let reason = format!(
+                            "{}; retry failed: {second}",
+                            crate::failure::sanitize_to(
+                                &first.to_string(),
+                                FIRST_ATTEMPT_MAX_CHARS
+                            )
+                        );
                         return self
                             .fail(
                                 state,
                                 key,
                                 rec,
                                 ctx,
-                                format!("{first}; retry failed: {second}"),
+                                FailureKind::from_agent_error(&second),
+                                &reason,
                                 usage,
                             )
                             .await;
@@ -584,44 +644,6 @@ impl<G: Gh, A: AgentAdapter, N: Notifier> Pipeline<'_, G, A, N> {
                 "{key}: review mode {:?}; skipping GitHub writes",
                 self.repo.review_mode
             );
-        }
-
-        // Inline comments: REST API per finding with file+line (A2); each is
-        // best-effort — failures are collected, never abort the review.
-        let mut inline_posted = 0u32;
-        let mut inline_failed = 0u32;
-        // `comments.inline: false` (design D7): findings stay in the body
-        // only; no inline posts.
-        let findings: &[_] = if post_to_github && self.repo.comments.inline {
-            &run.manifest.findings
-        } else {
-            &[]
-        };
-        for finding in findings {
-            let (Some(file), Some(line)) = (&finding.file, finding.line) else {
-                continue; // §8: findings without an anchor are not posted inline
-            };
-            let prefix = match finding.severity {
-                crate::agent::Severity::Blocking => "blocking",
-                crate::agent::Severity::Nit => "nit",
-            };
-            let comment = InlineComment {
-                body: format!("{prefix}: {}", finding.body),
-                commit_id: reviewed_sha.clone(),
-                path: file.clone(),
-                line,
-            };
-            match self
-                .writer
-                .post_inline_comment(&self.repo.name, rec.number, &comment)
-                .await
-            {
-                Ok(()) => inline_posted += 1,
-                Err(e) => {
-                    inline_failed += 1;
-                    tracing::warn!("{key}: inline comment on {file}:{line} failed: {e}");
-                }
-            }
         }
 
         // One review body: request-changes iff blocking findings exist,
@@ -672,10 +694,52 @@ impl<G: Gh, A: AgentAdapter, N: Notifier> Pipeline<'_, G, A, N> {
                     key,
                     rec,
                     ctx,
-                    format!("posting review failed: {e}"),
+                    FailureKind::GithubPost,
+                    &format!("posting review failed: {e}"),
                     run.usage,
                 )
                 .await;
+        }
+
+        // Inline comments: REST API per finding with file+line (A2); each is
+        // best-effort — failures are collected, never abort the review.
+        // They go out only after the review body is on GitHub: a body that
+        // fails to post fails the run, the run is retried later, and
+        // comments posted before it would then be posted a second time.
+        let mut inline_posted = 0u32;
+        let mut inline_failed = 0u32;
+        // `comments.inline: false` (design D7): findings stay in the body
+        // only; no inline posts.
+        let findings: &[_] = if post_to_github && self.repo.comments.inline {
+            &run.manifest.findings
+        } else {
+            &[]
+        };
+        for finding in findings {
+            let (Some(file), Some(line)) = (&finding.file, finding.line) else {
+                continue; // §8: findings without an anchor are not posted inline
+            };
+            let prefix = match finding.severity {
+                crate::agent::Severity::Blocking => "blocking",
+                crate::agent::Severity::Nit => "nit",
+            };
+            let comment = InlineComment {
+                body: format!("{prefix}: {}", finding.body),
+                commit_id: reviewed_sha.clone(),
+                path: file.clone(),
+                line,
+            };
+            match self
+                .writer
+                .post_inline_comment(&self.repo.name, rec.number, &comment)
+                .await
+            {
+                Ok(()) => inline_posted += 1,
+                Err(e) => {
+                    inline_failed += 1;
+                    tracing::warn!("{key}: inline comment on {file}:{line} failed: {e}");
+                }
+            }
         }
 
         // Design B2: a manifest brief is stored with the review at no extra
@@ -696,6 +760,12 @@ impl<G: Gh, A: AgentAdapter, N: Notifier> Pipeline<'_, G, A, N> {
         let drift = rec.head_sha != reviewed_sha;
         let retained_session = rec.review_session.clone();
 
+        // The review ends now, not when the run began: `last_review_at` and
+        // a drifted PR's re-review cooldown count from this moment.
+        let done_ctx = MachineCtx {
+            now: Utc::now(),
+            ..ctx
+        };
         let transition = machine::apply(
             Some(&rec),
             Event::ReviewDone {
@@ -705,7 +775,7 @@ impl<G: Gh, A: AgentAdapter, N: Notifier> Pipeline<'_, G, A, N> {
                 summary,
                 reviewed_sha: reviewed_sha.clone(),
             },
-            &ctx,
+            &done_ctx,
         );
         let mut rec = transition
             .record
@@ -827,6 +897,10 @@ impl<G: Gh, A: AgentAdapter, N: Notifier> Pipeline<'_, G, A, N> {
         let key = request.key.as_str();
         let engine_name = self.repo.brief_engine().to_string();
         let fail = |error: String, usage: Option<TokenUsage>| {
+            // Engine output is untrusted: the same sanitiser as a failed
+            // review's reason (this text is logged and shown as
+            // `brief_error`).
+            let error = sanitize_failure(&error);
             tracing::warn!("{key}: brief via '{engine_name}' failed: {error}");
             BriefRun {
                 brief: None,
@@ -901,12 +975,16 @@ impl<G: Gh, A: AgentAdapter, N: Notifier> Pipeline<'_, G, A, N> {
     }
 
     /// A run that cannot start (e.g. its override engine vanished from the
-    /// config before execution, design D2) fails through the normal
-    /// failure path: `ReviewStart` → [`Pipeline::fail`].
+    /// config before execution, design D2, or the PR could not be read from
+    /// GitHub) fails through the normal failure path: `ReviewStart` →
+    /// [`Pipeline::fail`]. `reason` is sanitised there; the outcome carries
+    /// the sanitised text. Errors when the record is not reviewable
+    /// (skipped, in review, terminal, untracked): nothing is recorded then.
     pub async fn fail_before_run(
         &self,
         state: &mut StateFile,
         key: &str,
+        kind: FailureKind,
         reason: String,
     ) -> Result<ReviewOutcome> {
         let rec = state
@@ -922,24 +1000,48 @@ impl<G: Gh, A: AgentAdapter, N: Notifier> Pipeline<'_, G, A, N> {
         let rec = machine::apply(Some(&rec), Event::ReviewStart, &ctx)
             .record
             .ok_or_else(|| anyhow!("{key}: cannot start a review from {:?}", rec.state))?;
-        self.fail(state, key, rec, ctx, reason, None).await
+        self.fail(state, key, rec, ctx, kind, &reason, None).await
     }
 
     /// Failure path: machine `ReviewFailed` (pending + fresh anchor +
-    /// attempts), on_failure notification, history entry (with the usage
-    /// the failed attempts reported, design D11), persist.
+    /// attempts + `last_failure`), on_failure notification, history entry
+    /// (with the kind, the reason, and the usage the failed attempts
+    /// reported, design D11), persist.
+    ///
+    /// `reason` is sanitised here, once ([`sanitize_failure`]: no escape
+    /// sequences, no secrets, one line, capped), and that one text is what
+    /// the log, the record, the history entry, the banner, and the outcome
+    /// carry.
+    #[allow(clippy::too_many_arguments)] // one failure, described once
     async fn fail(
         &self,
         state: &mut StateFile,
         key: &str,
         rec: PrRecord,
         ctx: MachineCtx<'_>,
-        reason: String,
+        kind: FailureKind,
+        reason: &str,
         usage: Option<TokenUsage>,
     ) -> Result<ReviewOutcome> {
-        tracing::warn!("{key}: review failed: {reason}");
+        let reason = sanitize_failure(reason);
+        tracing::warn!("{key}: review failed ({kind}): {reason}");
+        // The retry cooldown is anchored to the moment the run failed. The
+        // caller's context dates from the run's start, which can be two
+        // engine timeouts ago: anchored there, the retry would be due at once.
+        let ctx = MachineCtx {
+            now: Utc::now(),
+            ..ctx
+        };
         let retained_session = rec.review_session.clone();
-        let transition = machine::apply(Some(&rec), Event::ReviewFailed, &ctx);
+        let transition = machine::apply(
+            Some(&rec),
+            Event::ReviewFailed {
+                kind,
+                message: reason.clone(),
+                engine: Some(self.repo.engine.clone()),
+            },
+            &ctx,
+        );
         let mut rec = transition
             .record
             .ok_or_else(|| anyhow!("{key}: ReviewFailed rejected (not in review?)"))?;

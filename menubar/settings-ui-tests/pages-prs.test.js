@@ -620,3 +620,114 @@ test("Review PR… asks before a risky target and sends it confirmed", async () 
   assert.deepEqual(w.calls("review.request"), [{ target: "tool#8", confirm: true }]);
   assert.equal(w.page.querySelector(".review-pr .inline-note").textContent, "Queued tool#8.");
 });
+
+// ---- redraws after a menu, notes that expire, and failed review runs ------------
+
+test("after a row menu closes, focus on its trigger does not freeze the table", async () => {
+  let prs = X.prs();
+  const w = await X.open("prs", { "status.get": () => X.status((s) => { s.prs = prs; }) });
+  const trigger = menu(w, "acme/api#1").anchor.querySelector("button[aria-haspopup=menu]");
+  trigger.focus();
+  w.fire(trigger, "click");
+  assert.equal(trigger.getAttribute("aria-expanded"), "true");
+  // Closing it (a second click, or Escape) hands the focus back to the trigger.
+  w.fire(trigger, "click");
+  assert.equal(trigger.getAttribute("aria-expanded"), "false");
+  assert.equal(w.document.activeElement, trigger);
+  prs = prs.slice(0, 2);
+  prs[0].state = "in_review";
+  tick(w);
+  await w.settle();
+  assert.equal(rows(w).length, 2, "the poll redraws although the trigger still has the focus");
+  assert.equal(row(w, "acme/api#1").querySelector(".state-text").textContent, "In review");
+  // Picking an item closes the menu the same way: the row keeps updating.
+  const again = menu(w, "acme/api#2");
+  w.fire(again.anchor.querySelector("button[aria-haspopup=menu]"), "click");
+  w.fire(again.item("Open Review Chat…"), "click");
+  await w.settle();
+  prs = prs.slice(0, 1);
+  tick(w);
+  await w.settle();
+  assert.equal(rows(w).length, 1);
+});
+
+test("after a review request the page refreshes at once and again shortly after", async () => {
+  const w = await X.open("prs");
+  const before = w.calls("status.get").length;
+  w.fire(button(row(w, "acme/api#1"), "Review"), "click");
+  await w.settle();
+  assert.equal(w.calls("status.get").length, before + 1, "at once");
+  // app.bump()'s follow-ups (the daemon starts the run a moment later).
+  w.runTimers();
+  await w.settle();
+  assert.ok(w.calls("status.get").length > before + 1, "and again");
+});
+
+test("a row's ok note goes once the PR's review lands or fails; an error note stays", async () => {
+  let prs = X.prs();
+  const w = await X.open("prs", { "status.get": () => X.status((s) => { s.prs = prs; }) });
+  const note = () => w.page.querySelectorAll(".inline-note[role=status] span").map((n) => n.textContent);
+  w.fire(button(row(w, "acme/api#1"), "Review"), "click");
+  await w.settle();
+  assert.deepEqual(note(), ["Queued acme/api#1."]);
+  // A poll with nothing new keeps it.
+  tick(w);
+  await w.settle();
+  assert.deepEqual(note(), ["Queued acme/api#1."]);
+  // The review landed.
+  prs = X.prs();
+  Object.assign(prs[0], { state: "reviewed_approved", last_verdict: "approved", last_review_at: X.ago(0) });
+  tick(w);
+  await w.settle();
+  assert.deepEqual(note(), []);
+  // The same for a run that failed.
+  w.fire(button(row(w, "acme/api#1"), "Review"), "click");
+  await w.settle();
+  assert.deepEqual(note(), ["Queued acme/api#1."]);
+  prs = X.prs();
+  Object.assign(prs[0], { last_review_at: X.ago(0), last_failure: { at: X.ago(0), kind: "engine_failed", message: "exit 1" } });
+  tick(w);
+  await w.settle();
+  assert.deepEqual(note(), []);
+
+  // An error stays until it is dismissed, whatever the PR does.
+  let other = X.prs();
+  const refused = await X.open("prs", { "status.get": () => X.status((s) => { s.prs = other; }), "review.request": X.failing("acme/api#1 is already being reviewed") });
+  refused.fire(button(row(refused, "acme/api#1"), "Review"), "click");
+  await refused.settle();
+  other = X.prs();
+  other[0].last_review_at = X.ago(0);
+  tick(refused);
+  await refused.settle();
+  assert.equal(refused.page.querySelector(".inline-note.error span").textContent, "acme/api#1 is already being reviewed");
+});
+
+test("a failed review run: a Failed pill, why under it and on the row, as text only", async () => {
+  const failed = X.failedPr();
+  const r = P.rowModel(failed, X.NOW);
+  assert.deepEqual([r.stateId, r.state, r.failure, r.failureDetail], ["failed", "Failed", "Engine timed out", X.FAILURE_MESSAGE + " · claude · 5m ago · 2 attempts"]);
+  assert.deepEqual([P.rowModel(X.pr("a/b#1", "pending"), X.NOW).failure, P.rowModel(X.pr("a/b#1", "pending"), X.NOW).failureDetail], ["", ""]);
+  // A retry in flight: the old failure is not shown.
+  assert.equal(P.rowModel(X.failedPr("a/b#2", { state: "in_review" }), X.NOW).failure, "");
+  // It counts as needing attention, in the menu's "Needs review" group.
+  assert.deepEqual(P.filterRows([failed, X.pr("a/b#1", "pending")], { state: "attention" }).map((p) => p.key), ["acme/api#13"]);
+  assert.deepEqual(P.filterRows([failed], { state: "needs_review" }).map((p) => p.key), ["acme/api#13"]);
+
+  const w = await X.open("prs", { "status.get": () => X.status((s) => { s.prs.push(failed); }) });
+  const tr = row(w, "acme/api#13");
+  assert.equal(tr.querySelector(".state").dataset.state, "failed");
+  assert.equal(tr.querySelector(".state-text").textContent, "Failed");
+  assert.equal(tr.querySelector(".sub.failure-note").textContent, "Engine timed out");
+  const line = tr.querySelector(".pr-meta.failure-detail");
+  assert.equal(line.textContent, X.FAILURE_MESSAGE + " · claude · 5m ago · 2 attempts");
+  assert.equal(line.getAttribute("title"), line.textContent);
+  // Rows that did not fail have neither line.
+  assert.equal(row(w, "acme/api#1").querySelector(".failure-note"), null);
+  assert.equal(row(w, "acme/api#1").querySelector(".failure-detail"), null);
+  // The row's detail says so too, and Review is still offered.
+  w.fire(tr.querySelector("button.row-open"), "click");
+  assert.match(w.page.querySelector(".pr-detail .pr-facts").textContent, /Last run failed: Engine timed out/);
+  assert.equal(button(row(w, "acme/api#13"), "Review").disabled, false);
+  assert.deepEqual(X.markupIn(w.page), []);
+  assert.deepEqual(X.activeAttributes(w.page), []);
+});

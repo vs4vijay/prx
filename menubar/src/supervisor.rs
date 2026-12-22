@@ -29,6 +29,13 @@
 //!   [`HEALTH_RESTART_GAP`], doubling up to [`HEALTH_RESTART_MAX_GAP`] while
 //!   the daemon stays unhealthy. This is what recovers a daemon orphaned by
 //!   an earlier app in a stale system session.
+//! - A daemon being replaced that is still alive [`STOP_GRACE`] after its
+//!   SIGTERM is sent SIGKILL (once), as `prx daemon stop` does. When another
+//!   daemon turns up meanwhile (launchd's KeepAlive, the CLI), the
+//!   replacement is over and that daemon is supervised like any other.
+//! - An owned daemon that exits with [`prx::daemon::RESTART_EXIT_CODE`]
+//!   asked for a fresh start: it gets one at once, within [`HealthPolicy`],
+//!   and no failure is counted.
 //! - Quit SIGTERMs only the owned daemon and waits for its graceful exit;
 //!   "Quit PRX (keep reviewing)" and an external daemon are left running.
 //!
@@ -52,8 +59,9 @@ pub const FAILURE_WINDOW: Duration = Duration::from_secs(10 * 60);
 pub const BASE_DELAY: Duration = Duration::from_secs(1);
 /// Restart delay ceiling.
 pub const MAX_DELAY: Duration = Duration::from_secs(60);
-/// How long Quit waits for the owned daemon's graceful shutdown (the same
-/// window `prx daemon stop` grants before escalating).
+/// How long Quit waits for the owned daemon's graceful shutdown, and how
+/// long a daemon being replaced gets before SIGKILL (the same window
+/// `prx daemon stop` grants before escalating).
 pub const STOP_GRACE: Duration = Duration::from_secs(10);
 /// How often the daemon is probed while one runs (or should).
 pub const WATCH_INTERVAL: Duration = Duration::from_secs(5);
@@ -198,8 +206,9 @@ enum Cmd {
     Start,
     /// Manual "Restart daemon": replace whatever runs with a fresh daemon.
     Restart,
-    /// The owned child exited.
-    Exited { pid: u32 },
+    /// The owned child exited, with its exit code (None: killed by a
+    /// signal, or the wait failed).
+    Exited { pid: u32, code: Option<i32> },
     /// Quit: stop the owned daemon when `stop`, then acknowledge.
     Shutdown { stop: bool, done: Sender<()> },
 }
@@ -294,9 +303,19 @@ struct Worker {
     ready_wait: Option<(u32, SystemTime)>,
     /// A daemon this supervisor stopped to replace it: its exit or
     /// disappearance spawns a fresh one without counting as a failure.
-    replacing: Option<u32>,
+    replacing: Option<Replacing>,
     /// Probes in a row that found no daemon (adopted daemons only).
     missing: u32,
+}
+
+/// A daemon that was sent SIGTERM so a fresh one replaces it.
+#[derive(Debug, Clone, Copy)]
+struct Replacing {
+    pid: u32,
+    /// When the (first) SIGTERM was sent.
+    since: Instant,
+    /// SIGKILL was sent too; it is sent once.
+    killed: bool,
 }
 
 impl Worker {
@@ -317,7 +336,7 @@ impl Worker {
                     }
                 }
                 Ok(Cmd::Restart) => self.restart_now(),
-                Ok(Cmd::Exited { pid }) => self.exited(pid),
+                Ok(Cmd::Exited { pid, code }) => self.exited(pid, code),
                 Ok(Cmd::Shutdown { stop, done }) => {
                     if stop {
                         self.stop_owned(&rx);
@@ -404,8 +423,8 @@ impl Worker {
                     .name("prx-menubar-daemon-wait".into())
                     .spawn(move || {
                         let mut child = child;
-                        let _ = child.wait();
-                        let _ = tx.send(Cmd::Exited { pid });
+                        let code = child.wait().ok().and_then(|status| status.code());
+                        let _ = tx.send(Cmd::Exited { pid, code });
                     })
                     .expect("failed to spawn the daemon waiter thread");
                 self.ready_wait = Some((pid, spawned_at));
@@ -422,6 +441,7 @@ impl Worker {
     /// adopted one, a daemon appearing while none is expected, and the
     /// health of whatever answers.
     fn watch(&mut self) {
+        self.escalate_replacement();
         let owned = self.owned_pid();
         if let Some((pid, spawned_at)) = self.ready_wait {
             if owned != Some(pid) {
@@ -436,6 +456,23 @@ impl Worker {
         }
         let pid_owner = prx::daemon::pid_file_owner(&prx::paths::daemon_pid_file());
         let answer = (self.ask)();
+        if let Some(replacing) = self.replacing {
+            // Another daemon took over (launchd's KeepAlive, the CLI) before
+            // the old one was seen gone: the replacement is over. Left set,
+            // it would switch health restarts off and later start a daemon
+            // over a deliberate `prx daemon stop`.
+            let other = [pid_owner, answer.map(|a| a.pid)]
+                .into_iter()
+                .flatten()
+                .find(|pid| *pid != replacing.pid);
+            if let Some(other) = other {
+                eprintln!(
+                    "prx-menubar: daemon pid {other} runs in place of pid {}; the replacement is done",
+                    replacing.pid
+                );
+                self.replacing = None;
+            }
+        }
         if pid_owner.is_some() || answer.is_some() {
             self.missing = 0;
             if owned.is_none() {
@@ -458,6 +495,32 @@ impl Worker {
             }
         }
         self.schedule_watch();
+    }
+
+    /// A daemon being replaced that ignores SIGTERM (wedged) would keep its
+    /// pid file, and so block the fresh daemon, forever: once [`STOP_GRACE`]
+    /// has passed it is sent SIGKILL, once, as `prx daemon stop` does. Only
+    /// a pid that is still this data dir's daemon is signalled.
+    fn escalate_replacement(&mut self) {
+        let Some(replacing) = self.replacing else {
+            return;
+        };
+        if replacing.killed || replacing.since.elapsed() < STOP_GRACE {
+            return;
+        }
+        let pid = replacing.pid;
+        let ours = self.owned_pid() == Some(pid)
+            || prx::daemon::pid_file_owner(&prx::paths::daemon_pid_file()) == Some(pid);
+        if !ours || !process_alive(pid) {
+            return;
+        }
+        eprintln!(
+            "prx-menubar: daemon pid {pid} ignored SIGTERM for {STOP_GRACE:?}; sending SIGKILL"
+        );
+        signal(pid, libc::SIGKILL);
+        if let Some(replacing) = self.replacing.as_mut() {
+            replacing.killed = true;
+        }
     }
 
     /// An adopted daemon is gone: replace it unless the user stopped it.
@@ -494,7 +557,8 @@ impl Worker {
     }
 
     /// SIGTERM `pid` (the owned daemon, or the pid-file owner) so a fresh
-    /// daemon replaces it once it is gone.
+    /// daemon replaces it once it is gone. [`Worker::escalate_replacement`]
+    /// follows up when it does not go.
     fn replace(&mut self, pid: u32) {
         let owned = self.owned_pid() == Some(pid);
         let owner = prx::daemon::pid_file_owner(&prx::paths::daemon_pid_file()) == Some(pid);
@@ -502,7 +566,15 @@ impl Worker {
             eprintln!("prx-menubar: pid {pid} is not the daemon of this data dir; not signalling");
             return;
         }
-        self.replacing = Some(pid);
+        // A repeated request for the same daemon keeps the first SIGTERM's
+        // clock, so clicking "Restart daemon" again never delays the SIGKILL.
+        if !self.replacing.is_some_and(|r| r.pid == pid) {
+            self.replacing = Some(Replacing {
+                pid,
+                since: Instant::now(),
+                killed: false,
+            });
+        }
         self.set_state(DaemonState::Unmanaged);
         signal(pid, libc::SIGTERM);
     }
@@ -524,13 +596,13 @@ impl Worker {
         }
     }
 
-    fn exited(&mut self, pid: u32) {
+    fn exited(&mut self, pid: u32, code: Option<i32>) {
         if self.owned_pid() != Some(pid) {
             return;
         }
         self.set_owned(None);
         self.ready_wait = None;
-        if self.replacing == Some(pid) {
+        if self.replacing.is_some_and(|r| r.pid == pid) {
             self.replacing = None;
             eprintln!("prx-menubar: replaced daemon pid {pid} exited; starting a fresh one");
             self.attach_or_spawn();
@@ -551,7 +623,24 @@ impl Worker {
             self.set_state(DaemonState::Stopped { gave_up: false });
             return;
         }
-        eprintln!("prx-menubar: daemon pid {pid} exited unexpectedly");
+        if code == Some(prx::daemon::RESTART_EXIT_CODE) {
+            // "Restart me" (poll health), not a crash: a fresh daemon at
+            // once and no failure counted. `HealthPolicy` bounds it, so a
+            // daemon that keeps asking falls back to the crash backoff.
+            if self.health.allow(Instant::now()) {
+                eprintln!(
+                    "prx-menubar: daemon pid {pid} exited for a restart (code {}); starting a fresh one",
+                    prx::daemon::RESTART_EXIT_CODE
+                );
+                self.attach_or_spawn();
+                return;
+            }
+            eprintln!(
+                "prx-menubar: daemon pid {pid} asked for a restart again within the health gap; treating it as a failure"
+            );
+        } else {
+            eprintln!("prx-menubar: daemon pid {pid} exited unexpectedly");
+        }
         self.failed();
     }
 
@@ -586,7 +675,7 @@ impl Worker {
         let deadline = Instant::now() + STOP_GRACE;
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
             match rx.recv_timeout(left) {
-                Ok(Cmd::Exited { pid: exited }) if exited == pid => {
+                Ok(Cmd::Exited { pid: exited, .. }) if exited == pid => {
                     eprintln!("prx-menubar: owned daemon pid {pid} stopped");
                     self.set_owned(None);
                     return;
@@ -731,7 +820,6 @@ fn ask_daemon() -> Option<Answer> {
     })
 }
 
-#[cfg(test)]
 fn process_alive(pid: u32) -> bool {
     // SAFETY: kill(2) with signal 0 only probes for existence.
     unsafe { libc::kill(pid as i32, 0) == 0 }
@@ -802,10 +890,16 @@ mod tests {
     /// app had): it claims the pid file, exits 0 on SIGTERM, and is reaped
     /// by a thread so a dead one never lingers as a zombie.
     fn external_daemon(dir: &Path) -> u32 {
+        external_daemon_trapping(dir, "exit 0")
+    }
+
+    /// [`external_daemon`] with the SIGTERM trap given: `""` ignores the
+    /// signal, as a wedged daemon does.
+    fn external_daemon_trapping(dir: &Path, on_term: &str) -> u32 {
         let fake = dir.join("external-prx");
         std::fs::write(
             &fake,
-            format!("#!/bin/sh\n{FAKE_READY}trap 'exit 0' TERM\nwhile :; do sleep 0.05; done\n"),
+            format!("#!/bin/sh\n{FAKE_READY}trap '{on_term}' TERM\nwhile :; do sleep 0.05; done\n"),
         )
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -938,6 +1032,161 @@ mod tests {
             };
             assert_ne!(pid, external);
             assert!(!process_alive(external), "the unhealthy daemon was stopped");
+            supervisor.shutdown(true);
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// A wedged daemon ignores SIGTERM and keeps its pid file: the
+    /// replacement used to wait for it forever, and every "Restart daemon"
+    /// click only sent another SIGTERM. After the stop grace it is killed.
+    #[test]
+    fn a_daemon_that_ignores_sigterm_is_killed_and_replaced() {
+        let dir = sandbox("wedged");
+        in_sandbox(&dir.clone(), move || {
+            let wedged = external_daemon_trapping(&dir, "");
+            let (tx, rx) = mpsc::channel();
+            let supervisor = Supervisor::spawn(Some(fake_prx(&dir)), move |s| {
+                let _ = tx.send(s);
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            supervisor.restart_daemon();
+            std::thread::sleep(Duration::from_secs(1));
+            assert!(process_alive(wedged), "SIGTERM alone does not stop it");
+            // A second click must not push the SIGKILL further away.
+            supervisor.restart_daemon();
+            // The grace period, the probe that kills, the probes that see
+            // it gone, and the spawn.
+            let deadline = Instant::now() + STOP_GRACE + Duration::from_secs(50);
+            let pid = loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(left).expect("a fresh daemon is started") {
+                    DaemonState::Running { pid } => break pid,
+                    DaemonState::Restarting { .. } | DaemonState::Stopped { .. } => {
+                        panic!("a replacement is not a failure")
+                    }
+                    _ => {}
+                }
+            };
+            assert_ne!(pid, wedged);
+            assert!(!process_alive(wedged), "the wedged daemon was killed");
+            supervisor.shutdown(true);
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// A daemon that someone else starts (launchd's KeepAlive, the CLI)
+    /// right after the replaced one died ends the replacement. It used to
+    /// stay pending, and a later `prx daemon stop` was then overridden by a
+    /// spawn.
+    #[test]
+    fn a_daemon_that_takes_over_during_a_replacement_can_be_stopped_on_purpose() {
+        let dir = sandbox("takeover");
+        in_sandbox(&dir.clone(), move || {
+            let first = external_daemon(&dir);
+            let (tx, rx) = mpsc::channel();
+            let supervisor = Supervisor::spawn(Some(fake_prx(&dir)), move |s| {
+                let _ = tx.send(s);
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            supervisor.restart_daemon();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while process_alive(first) {
+                assert!(Instant::now() < deadline, "the first daemon is stopped");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // Before the supervisor's probes find no daemon, another one
+            // claims the pid file.
+            let second = external_daemon(&dir);
+            assert_ne!(first, second);
+            // At least one probe sees the second daemon.
+            std::thread::sleep(WATCH_INTERVAL + Duration::from_secs(1));
+            assert_eq!(rx.try_recv().ok(), None, "attached: nothing spawned");
+            std::fs::write(prx::paths::daemon_stop_marker(), format!("{second}\n")).unwrap();
+            signal(second, libc::SIGTERM);
+            assert_eq!(
+                wait_state(&rx, |_| true),
+                DaemonState::Stopped { gave_up: false }
+            );
+            assert_eq!(
+                rx.recv_timeout(Duration::from_secs(6)).ok(),
+                None,
+                "nothing is started"
+            );
+            assert!(prx::paths::daemon_stop_marker().exists());
+            supervisor.shutdown(true);
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// A fake `prx` whose first run looks ready and then exits 75, as a
+    /// supervised daemon does when its polls keep failing; later runs stay
+    /// up until SIGTERM. The first run leaves its pid in `first-pid`.
+    fn restart_asking_prx(dir: &Path) -> PathBuf {
+        let fake = dir.join("prx");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\n\
+                 if [ ! -f \"$PRX_DATA_DIR/first-pid\" ]; then\n\
+                 echo $$ > \"$PRX_DATA_DIR/first-pid\"\n\
+                 {FAKE_READY}sleep 0.6\n\
+                 exit {}\n\
+                 fi\n\
+                 {FAKE_READY}trap 'exit 0' TERM\nwhile :; do sleep 0.05; done\n",
+                prx::daemon::RESTART_EXIT_CODE
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        fake
+    }
+
+    /// Exit code 75 means "restart me": a fresh daemon at once, no
+    /// "Daemon restarting · failure 1 of 5", and no crash budget used.
+    #[test]
+    fn an_exit_for_a_restart_is_not_counted_as_a_failure() {
+        let dir = sandbox("exit75");
+        in_sandbox(&dir.clone(), move || {
+            let fake = restart_asking_prx(&dir);
+            let first_pid_file = dir.join("first-pid");
+            let (tx, rx) = mpsc::channel();
+            let supervisor = Supervisor::spawn(Some(fake), move |s| {
+                let _ = tx.send(s);
+            });
+            let fresh = loop {
+                let state = rx
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("state change");
+                assert!(
+                    !matches!(
+                        state,
+                        DaemonState::Restarting { .. } | DaemonState::Stopped { .. }
+                    ),
+                    "an exit for a restart is not a failure: {state:?}"
+                );
+                if let DaemonState::Running { pid } = state {
+                    let first: Option<u32> = std::fs::read_to_string(&first_pid_file)
+                        .ok()
+                        .and_then(|text| text.trim().parse().ok());
+                    assert!(first.is_some(), "the first run recorded its pid");
+                    if first != Some(pid) {
+                        break pid;
+                    }
+                }
+            };
+            assert!(process_alive(fresh));
+            // The budget is untouched: a real crash now is failure 1.
+            signal(fresh, libc::SIGKILL);
+            assert_eq!(
+                wait_state(&rx, |s| matches!(s, DaemonState::Restarting { .. })),
+                DaemonState::Restarting {
+                    delay_secs: 1,
+                    failures: 1
+                }
+            );
+            wait_state(&rx, |s| matches!(s, DaemonState::Running { .. }));
             supervisor.shutdown(true);
             let _ = std::fs::remove_dir_all(&dir);
         });

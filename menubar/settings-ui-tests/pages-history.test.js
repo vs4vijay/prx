@@ -83,7 +83,10 @@ test("model: the detail's duration, posting and blocking findings", () => {
   // `posted` is three-valued: an older line says nothing either way.
   assert.equal(H.detailModel({ event: "review_completed" }).posted, null);
   assert.equal(H.detailModel({ event: "review_completed", posted: false }).posted, false);
-  assert.deepEqual(H.detailModel({ event: "review_failed" }), { brief: null, review: null, briefUsage: null, duration: null, blocking: [], posted: null });
+  assert.deepEqual(H.detailModel({ event: "review_failed" }), { brief: null, review: null, briefUsage: null, duration: null, blocking: [], posted: null,
+    failure: { title: "Review failed", reason: "" } });
+  assert.equal(H.detailModel({ event: "review_completed" }).failure, null);
+  assert.deepEqual(H.detailModel(X.failedEntry()).failure, { title: "Engine timed out", reason: X.FAILURE_MESSAGE });
 });
 
 test("model: paging and merging are stable with duplicate timestamps and empty pages", () => {
@@ -193,9 +196,11 @@ test("details for a silent engine, a failed review, and both outcomes of a brief
   let detail = open(3);
   assert.deepEqual(detail.querySelectorAll("h3").map((h) => h.textContent), ["Review usage", "Brief usage"]);
   assert.deepEqual(detail.querySelectorAll("p.muted").map((p) => p.textContent), ["Not reported by the engine.", "No brief for this run."]);
-  // A failed review: its partial usage, and no brief section at all.
+  // A failed review: why (nothing recorded by an older daemon), its partial
+  // usage, and no brief section at all.
   detail = open(4);
-  assert.deepEqual(detail.querySelectorAll("h3").map((h) => h.textContent), ["Review usage"]);
+  assert.deepEqual(detail.querySelectorAll("h3").map((h) => h.textContent), ["Why it failed", "Review usage"]);
+  assert.equal(detail.querySelector(".failure-block p").textContent, "No reason was recorded for this run. The daemon's log may say more.");
   assert.deepEqual(detail.querySelectorAll("dt").map((d) => d.textContent), ["Input", "Total"]);
   // A brief run: its text and its own usage, never "Review usage".
   detail = open(7);
@@ -387,4 +392,63 @@ test("a failing Load more shows the error; one answered after leaving is dropped
   const raw = v.page.textContent;
   await v.settle();
   assert.equal(v.page.textContent, raw);
+});
+
+// ---- the way to the PR, and why a review run failed -----------------------------
+
+test("every row leads to its PR: Show details in the detail, or after a plain row's tags", async () => {
+  const w = await X.open("history");
+  // A plain row (no detail) carries the link itself.
+  const plain = items(w)[0];
+  assert.equal(plain.querySelector(".list-row").tagName, "DIV");
+  const link = button(plain, "Show details");
+  assert.equal(link.getAttribute("aria-label"), "Show details of acme/api#2");
+  // A row that opens is a button: its link is in the detail, never inside it.
+  assert.equal(button(items(w)[1].querySelector(".list-row"), "Show details"), undefined);
+  assert.equal(w.page.querySelectorAll("button button").length, 0);
+  w.fire(items(w)[1].querySelector(".list-row"), "click");
+  assert.equal(w.page.querySelectorAll("button button").length, 0);
+  w.fire(button(w.page.querySelector(".history-detail"), "Show details"), "click");
+  assert.deepEqual([w.window.prxApp.state.page, w.window.prxApp.state.pr], ["pr", "acme/web#6"]);
+
+  const other = await X.open("history");
+  other.fire(button(items(other)[5], "Show details"), "click");
+  assert.deepEqual([other.window.prxApp.state.page, other.window.prxApp.state.pr], ["pr", "solo/tool#7"]);
+
+  // A key the window cannot open gets no link, in the row or the detail.
+  const odd = X.entry("pr_merged", "acme/api#1", X.MIN);
+  odd.repo = "not a repo";
+  const failed = X.failedEntry("acme/api#1", 2 * X.MIN);
+  failed.repo = "not a repo";
+  const strange = await X.open("history", { "history.list": () => ({ entries: [odd, failed] }) });
+  strange.fire(items(strange)[1].querySelector(".list-row"), "click");
+  assert.equal(button(strange.page, "Show details"), undefined);
+});
+
+test("a failed review says why: the kind on the row, the reason in the detail, as text", async () => {
+  const v = H.entryView(X.failedEntry(), X.NOW);
+  assert.deepEqual([v.stateId, v.summary, v.hasDetail], ["failed", "Engine timed out", true]);
+  const kindOnly = X.failedEntry("acme/api#14", 6 * X.MIN, true);
+  kindOnly.kind = "github_post";
+  const w = await X.open("history", { "history.list": () => ({ entries: [X.failedEntry(), kindOnly, X.failedEntry("acme/api#15", 7 * X.MIN, true)] }) });
+  assert.deepEqual(items(w).map(tags), [["Engine timed out", "claude"], ["Couldn't post to GitHub", "claude"], ["Review failed", "claude"]]);
+  const open = (i) => { w.fire(items(w)[i].querySelector(".list-row"), "click"); return w.page.querySelector(".history-detail"); };
+  let detail = open(0);
+  assert.equal(detail.querySelector("h3").textContent, "Why it failed");
+  assert.equal(detail.querySelector(".failure-block p").textContent, "Engine timed out: " + X.FAILURE_MESSAGE);
+  assert.deepEqual(X.markupIn(w.page), []);
+  assert.deepEqual(X.activeAttributes(w.page), []);
+  // A kind without a reason, and an older daemon's entry with neither.
+  assert.equal(open(1).querySelector(".failure-block p").textContent, "Couldn't post to GitHub.");
+  detail = open(2);
+  assert.equal(detail.querySelector(".failure-block p").textContent, "No reason was recorded for this run. The daemon's log may say more.");
+  assert.ok(detail.querySelector(".failure-block p").classList.contains("muted"));
+  // A reason without a kind is shown as it is.
+  const bare = X.failedEntry("acme/api#16", X.MIN, true);
+  bare.reason = "agent exited with status 2";
+  const other = await X.open("history", { "history.list": () => ({ entries: [bare] }) });
+  other.fire(items(other)[0].querySelector(".list-row"), "click");
+  assert.equal(other.page.querySelector(".failure-block p").textContent, "agent exited with status 2");
+  // The filter still finds them.
+  assert.ok(O.EVENTS.some((e) => e[0] === "review_failed" && e[1] === "Review failed"));
 });

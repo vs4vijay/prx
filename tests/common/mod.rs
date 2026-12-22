@@ -272,4 +272,4 @@ pub fn write_pr_fixture(fake_gh_dir: &Path, repo: &str, number: u64, entry: &str
 }
 
 pub const LIST_ARGS: &str =
-    "pr list -R {repo} --json number,title,author,headRefName,headRefOid,isDraft,createdAt,url --state open --limit 200";
+    "pr list -R {repo} --json number,title,author,headRefName,headRefOid,isDraft,createdAt,url,labels --state open --limit 200";

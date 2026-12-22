@@ -236,6 +236,17 @@ code { background: var(--fill); border-radius: var(--radius-xs); padding: 1px va
 .daemon::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--control-line); }
 .daemon.on::before { background: var(--ok); }
 .daemon.off::before { background: var(--error); }
+/* The indicator with the Refresh button beside it, and the line under them
+   that says how the last manual refresh went. */
+.daemon-row { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-5) var(--space-2) 0 0; }
+.daemon-row .daemon { flex: 1; min-width: 0; padding-top: 0; }
+#refresh[aria-busy="true"] { cursor: progress; }
+#refresh[aria-busy="true"] .icon { animation: refresh-spin 0.9s linear infinite; }
+@keyframes refresh-spin { to { transform: rotate(360deg); } }
+.refresh-status { margin: 0; padding: var(--space-2) var(--space-5) 0; color: var(--muted); font-size: var(--text-caption); overflow-wrap: anywhere; }
+.refresh-status.error { color: var(--error); }
+/* The PRX app section's own error sits between its note and its rows. */
+.banner.app-section-error { margin: 0 0 var(--space-4); }
 
 #main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 
@@ -904,6 +915,9 @@ button.list-row:hover { background: var(--fill); }
 .list-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
 .list-aside { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-3); flex-wrap: wrap; color: var(--muted); font-size: var(--text-caption); text-align: right; }
 .list-empty { padding: var(--space-6) var(--space-7); color: var(--muted); text-wrap: pretty; }
+/* The dashboard's usage card when its numbers could not be read: the message and Try again on one line. */
+.usage-error { display: flex; align-items: center; gap: var(--space-4); }
+.usage-error p { margin: 0; }
 .tokens-line { white-space: nowrap; }
 
 .toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-4); margin-top: var(--space-8); }
@@ -947,6 +961,8 @@ table.prs td.state-cell .sub { margin-top: 3px; padding-left: var(--space-1); }
 .pr-meta { display: flex; gap: var(--space-3); color: var(--muted); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .pr-meta .mono { color: var(--fg); }
 .pr-row.terminal .row-open, .pr-row.terminal .pr-meta .mono { color: var(--muted); }
+/* The reason a PR's last review failed, under its state and in the detail row. */
+table.prs td.state-cell .sub.failure-note, .pr-meta.failure-detail { color: var(--error); }
 .row-actions { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-2); white-space: nowrap; }
 tr.detail-row td { border-top: 0; padding-top: 0; white-space: normal; }
 tr.pr-row.open td { background: var(--fill); }

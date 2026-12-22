@@ -40,16 +40,16 @@ Guides for the larger topics: [review modes](../guides/review-modes.md),
 | `defaults.review_mode` | `review comment` | `off`, `monitor`, or `review comment` — see [Review mode](../guides/review-modes.md). |
 | `defaults.schedule` | *(unset)* | Cron expression gating when reviews enqueue — see [Review schedule](../guides/schedule.md). Unset = review whatever is due on every poll. |
 | `defaults.cooldown.before_first_review_minutes` | `60` | Wait after the PR's **GitHub creation time** before the first review. |
-| `defaults.cooldown.between_re_reviews_minutes` | `30` | Wait after a **new-commit detection** before a re-review. |
+| `defaults.cooldown.between_re_reviews_minutes` | `30` | Wait after a **new-commit detection** before a re-review. After a failed review, or when commits arrive while a review is running, the wait counts from the end of that run. |
 | `defaults.review_prompt` | `default` | The review prompt **text** (`default` = the built-in prompt). Not a file path — see [Prompts](../guides/prompts.md). |
 | `defaults.extra_prompt` | *(unset)* | Instructions appended to every review prompt — see [Prompts](../guides/prompts.md). |
-| `defaults.max_concurrent_reviews` | `1` | Cap on reviews running simultaneously (global FIFO queue, oldest-due-first). Sized at daemon start: the effective cap is the largest value across defaults and repos. Must be at least 1, at every level. |
-| `defaults.diff_max_files` | `50` | Diff-size cap. Larger diffs are skipped with a `too_large` note — no agent run, no GitHub writes — and re-checked on later polls. |
+| `defaults.max_concurrent_reviews` | `1` | Cap on reviews running simultaneously (global FIFO queue, oldest-due-first). Sized at daemon start: the effective cap is the largest value across defaults and repos. Must be at least 1, at every level. Known issue: reviews currently run one at a time whatever this is set to; see [Troubleshooting](../troubleshooting.md#commands-time-out-while-a-review-is-running). |
+| `defaults.diff_max_files` | `50` | Diff-size cap. Larger diffs are skipped with a `too_large` note — no agent run, no GitHub writes — and re-checked on later polls. You get one notification and one history line per size: an oversized PR that has not changed is passed over quietly, and announced again only when its size changes. The counts are GitHub's totals for the PR, so a PR with more than 100 files or commits is measured in full. |
 | `defaults.diff_max_lines` | `4000` | Second cap (files changed vs. additions+deletions). |
 | `defaults.agent_timeout_seconds` | `600` | Wall-clock budget per agent run; the process is killed on expiry and the run retried once. Must be at least 1, at every level. |
 | `defaults.skip.drafts` | `true` | Draft PRs are *tracked* under `skipped (draft)`, not invisible. |
 | `defaults.skip.authors` | `[]` | Exact author logins to skip (e.g. `dependabot[bot]`). |
-| `defaults.skip.labels` | `["wip", "do-not-review"]` | Case-insensitive exact label match. |
+| `defaults.skip.labels` | `["wip", "do-not-review"]` | Case-insensitive exact label match. Like the other skip rules, it is checked when prx first sees the PR, when the PR is reopened, and when a draft becomes ready; a label added to a PR that prx already tracks does not skip it (use `prx snooze` or `prx ignore`). |
 | `defaults.skip.branches` | `[]` | Glob patterns on the head branch. |
 | `defaults.notifications.enabled` | `true` | Master switch: `false` stops every banner and sound (daemon and menu bar); state, history, and the menu keep updating. **Global** — rejected under `orgs:`/`repos:`. |
 | `defaults.notifications.*` | see below | Event → tier mapping; the other keys ARE the event list. |

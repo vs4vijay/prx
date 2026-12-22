@@ -86,6 +86,23 @@ function prs() {
   ];
 }
 
+// A pending PR whose most recent review run failed (status `last_failure`
+// and `review_attempts`). The message is hostile: it is only ever text.
+const FAILURE_MESSAGE = "claude gave no answer within 900s " + EVIL;
+function failedPr(key, extra) {
+  return pr(key || "acme/api#13", "pending", Object.assign({
+    title: "Add rate limits", created_at: ago(4 * HOUR), review_attempts: 2,
+    last_failure: { at: ago(5 * MIN), kind: "engine_timeout", message: FAILURE_MESSAGE, engine: "claude" },
+  }, extra || {}));
+}
+
+// A `review_failed` history entry: with the reason and kind a current daemon
+// records, or (`bare`) as an older daemon wrote it.
+function failedEntry(key, at, bare) {
+  return entry("review_failed", key || "acme/api#13", at === undefined ? 5 * MIN : at,
+    Object.assign({ title: "Add rate limits", agent: "claude" }, bare ? {} : { kind: "engine_timeout", reason: FAILURE_MESSAGE }));
+}
+
 function status(change) {
   const out = {
     version: "0.1.1", pid: 4242, uptime_seconds: 3600, in_flight: 1, queue_depth: 2, next_poll: new Date(NOW + 6 * MIN).toISOString(),
@@ -183,6 +200,7 @@ function daemon(handlers) {
     "review.preflight": (params) => ({ key: params.target, warnings: [] }),
     "review.request": (params) => ({ enqueued: [params.target] }),
     "app.review_chat.open": (params) => ({ opened: params.key }),
+    "app.refresh": () => ({ refreshed: true }),
     "brief.request": () => ({ ok: true }),
     "pause.start": () => ({ ok: true }),
     "pause.resume": () => ({ ok: true }),
@@ -264,6 +282,6 @@ function activeAttributes(node) {
   return out;
 }
 
-module.exports = { NOW, MIN, HOUR, DAY, ago, EVIL, LONG, UNICODE, CONTRACT, SHIPPED_PROMPT, USAGE, config, pr, prs, status, entry, history, totals, usage,
+module.exports = { NOW, MIN, HOUR, DAY, ago, EVIL, LONG, UNICODE, CONTRACT, SHIPPED_PROMPT, USAGE, config, pr, prs, failedPr, failedEntry, FAILURE_MESSAGE, status, entry, history, totals, usage,
   insights, riskyPreflight, daemon, open, openPr, offline, failing, markupIn, activeAttributes,
   field, rowOf, errorOf, type, toggle, choose, pickOption, optionLabels, save, lastPut, storing };

@@ -1203,6 +1203,8 @@ mod tests {
             author: "a".into(),
             agent: agent.map(Into::into),
             usage,
+            kind: None,
+            reason: None,
         }
     }
 

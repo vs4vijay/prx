@@ -44,13 +44,24 @@ async fn gh_cli_pr_view_diff_and_posting_helpers_match_the_contract() {
     assert_eq!(detail.deletions, 6);
     assert_eq!(detail.head_sha.as_deref(), Some("2222")); // last commit = head
 
+    // gh caps `commits` and `files` at 100 entries: the head comes from
+    // `headRefOid` and the file count from `changedFiles` when reported.
+    write_file(
+        &dir.child("org_one#6.detail.json"),
+        r#"{"files":[{"path":"a"}],"additions":1,"deletions":0,
+            "commits":[{"oid":"commit-100"}],"headRefOid":"real-head","changedFiles":140}"#,
+    );
+    let big = gh.pr_view("org/one", 6).await.unwrap();
+    assert_eq!(big.files_changed, 140);
+    assert_eq!(big.head_sha.as_deref(), Some("real-head"));
+
     // Missing fixture → empty detail (the A14 cap check passes on it).
     let empty = gh.pr_view("org/none", 1).await.unwrap();
     assert_eq!(empty.files_changed, 0);
     assert_eq!(empty.head_sha, None);
-    assert!(calls(&dir)
-        .iter()
-        .any(|l| l == "pr view 5 -R org/one --json files,additions,deletions,commits"));
+    assert!(calls(&dir).iter().any(|l| {
+        l == "pr view 5 -R org/one --json files,additions,deletions,commits,headRefOid,changedFiles"
+    }));
 
     // ---- pr diff
     write_file(

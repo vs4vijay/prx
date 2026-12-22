@@ -376,3 +376,107 @@ test("pause: the mock starts, restarts and lifts a pause like the daemon", () =>
   assert.equal(mock.call("pause.resume").paused_until, null);
   assert.equal(mock.call("status.get").paused_until, undefined);
 });
+
+// ---- failed review runs, row notes, and the "hands on it" check -----------------
+
+test("a pending PR with last_failure is failed and needs attention; other states keep theirs", () => {
+  const failure = { at: new Date(NOW - 5 * 60e3).toISOString(), kind: "engine_timeout", message: "  no answer within 900s  ", engine: "claude" };
+  const failed = { key: "a/b#1", state: "pending", last_failure: failure, review_attempts: 2 };
+  assert.equal(O.stateOf(failed), "failed");
+  assert.equal(O.stateLabel(failed), "Failed");
+  assert.equal(O.stateView("failed").tone, "error");
+  assert.equal(O.needsAttention(failed), true);
+  // The menu's group does not change: it is still waiting for a review.
+  assert.equal(O.groupOf(failed), "needs_review");
+  // An older daemon sends no last_failure.
+  assert.equal(O.stateOf({ state: "pending" }), "needs_review");
+  assert.equal(O.needsAttention({ state: "pending" }), false);
+  assert.equal(O.stateOf({ state: "pending", last_failure: null }), "needs_review");
+  // Only a pending PR turns "failed"; a reviewed one keeps its verdict.
+  assert.equal(O.stateOf({ state: "reviewed_changes_requested", last_failure: failure }), "changes_requested");
+  assert.equal(O.stateOf({ state: "in_review", last_failure: failure }), "in_review");
+
+  assert.deepEqual(O.failureNote(failed, NOW), { kind: "engine_timeout", title: "Engine timed out", message: "no answer within 900s",
+    at: failure.at, when: "5m ago", engine: "claude", attempts: 2 });
+  assert.equal(O.failureMeta(O.failureNote(failed, NOW)), "claude · 5m ago · 2 attempts");
+  assert.equal(O.failureNote({ state: "pending" }, NOW), null);
+  // Only what is known: no engine, no time, no attempts, an unknown kind.
+  const bare = O.failureNote({ state: "pending", last_failure: { kind: "from_the_future" } }, NOW);
+  assert.deepEqual(bare, { kind: "from_the_future", title: "Review failed", message: "", at: null, when: "", engine: "", attempts: 0 });
+  assert.equal(O.failureMeta(bare), "");
+  assert.equal(O.failureMeta(O.failureNote({ last_failure: { at: failure.at }, review_attempts: 1 }, NOW)), "5m ago · 1 attempt");
+  // While a new run is in flight the old failure is not shown.
+  assert.equal(O.shownFailure({ state: "in_review", last_failure: failure }, NOW), null);
+  assert.equal(O.shownFailure(failed, NOW).title, "Engine timed out");
+});
+
+test("every failure kind has a plain label; anything else is \"Review failed\"", () => {
+  const kinds = ["engine_not_found", "engine_timeout", "engine_failed", "invalid_manifest", "engine_config", "api_key_missing", "llm_api", "github_read", "github_post", "internal"];
+  assert.deepEqual(Object.keys(O.FAILURE_LABELS).sort(), kinds.slice().sort());
+  assert.deepEqual(kinds.map(O.failureLabel), ["Engine not found", "Engine timed out", "Engine failed", "Invalid review output", "Engine misconfigured",
+    "API key missing", "LLM API error", "Couldn't read from GitHub", "Couldn't post to GitHub", "Internal error"]);
+  assert.deepEqual(["unknown", "", undefined, null, 7, "toString", "__proto__"].map(O.failureLabel), Array(7).fill("Review failed"));
+  // History: the row's words, and the detail's reason.
+  assert.ok(O.EVENTS.some((e) => e[0] === "review_failed"));
+  assert.equal(O.eventSummary({ event: "review_failed" }), "Review failed");
+  assert.equal(O.eventSummary({ event: "review_failed", kind: "api_key_missing", reason: "ANTHROPIC_API_KEY is not set" }), "API key missing");
+  assert.equal(O.eventSummary({ event: "review_failed", kind: "mystery" }), "Review failed");
+  assert.deepEqual(O.entryFailure({ event: "review_failed", kind: "github_post", reason: " 422 from GitHub " }), { title: "Couldn't post to GitHub", reason: "422 from GitHub" });
+  assert.deepEqual(O.entryFailure({ event: "review_failed" }), { title: "Review failed", reason: "" });
+  assert.deepEqual(O.entryFailure({ event: "review_failed", reason: 5 }), { title: "Review failed", reason: "" });
+});
+
+test("row notes: ok and neutral ones expire, by age or once the PR moved on; errors and calls in flight stay", () => {
+  const pr = { key: "a/b#1", state: "pending", last_review_at: null };
+  const ok = O.makeNote("ok", "Queued a/b#1.", pr, NOW);
+  assert.deepEqual(ok, { kind: "ok", text: "Queued a/b#1.", at: NOW, stamp: "|", busy: false });
+  assert.equal(O.noteExpired(ok, pr, NOW + O.NOTE_TTL - 1), false);
+  assert.equal(O.noteExpired(ok, pr, NOW + O.NOTE_TTL), true);
+  // The review landed, or failed: the note is old news at once.
+  assert.equal(O.noteExpired(ok, Object.assign({}, pr, { last_review_at: "2026-10-14T12:00:05Z" }), NOW + 1000), true);
+  assert.equal(O.noteExpired(ok, Object.assign({}, pr, { last_failure: { at: "2026-10-14T12:00:05Z" } }), NOW + 1000), true);
+  assert.equal(O.noteExpired(O.makeNote("", "Not reviewed.", pr, NOW), pr, NOW + O.NOTE_TTL), true);
+  assert.equal(O.noteExpired(O.makeNote("error", "refused", pr, NOW), Object.assign({}, pr, { last_review_at: "x" }), NOW + 10 * O.NOTE_TTL), false);
+  assert.equal(O.noteExpired(O.makeNote("", "Requesting…", pr, NOW, true), pr, NOW + 10 * O.NOTE_TTL), false);
+  // No note, or one from before notes had a time: left alone.
+  assert.equal(O.noteExpired(undefined, pr, NOW), false);
+  assert.equal(O.noteExpired({ kind: "ok", text: "old" }, pr, NOW + 10 * O.NOTE_TTL), false);
+});
+
+test("busyUnder: a focused field or an open menu holds a redraw; a closed menu's trigger does not", () => {
+  const node = (tag, extra) => Object.assign({ tagName: tag, attrs: {}, parent: null, kids: [],
+    getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
+    contains(other) { for (let n = other; n; n = n.parent) if (n === this) return true; return false; },
+    closest() { for (let n = this; n; n = n.parent) if (n.anchor) return n; return null; },
+    querySelectorAll() { const out = []; (function walk(n) { n.kids.forEach((k) => { if ("aria-expanded" in k.attrs) out.push(k); walk(k); }); })(this); return out; },
+  }, extra || {});
+  const add = (parent, child) => { child.parent = parent; parent.kids.push(child); return child; };
+  const box = node("DIV");
+  const anchor = add(box, node("SPAN", { anchor: true }));
+  const trigger = add(anchor, node("BUTTON", { attrs: { "aria-expanded": "false" } }));
+  const item = add(anchor, node("BUTTON"));
+  const input = add(box, node("INPUT"));
+  const plain = add(box, node("BUTTON"));
+  const outside = node("TEXTAREA");
+  assert.equal(O.busyUnder(box, trigger), false, "focus came back to a closed menu's trigger");
+  trigger.attrs["aria-expanded"] = "true";
+  assert.equal(O.busyUnder(box, trigger), true);
+  assert.equal(O.busyUnder(box, item), true, "focus on an item of the open menu");
+  assert.equal(O.busyUnder(box, input), true);
+  assert.equal(O.busyUnder(box, plain), false);
+  assert.equal(O.busyUnder(box, outside), false, "a field elsewhere on the page");
+  assert.equal(O.busyUnder(box, null), false);
+  assert.equal(O.busyUnder(null, input), false);
+  // In node there is no document: nothing is focused.
+  assert.equal(O.busyUnder(box), false);
+});
+
+test("bump: the shell's app.bump() when it has one, else one refresh", () => {
+  const calls = [];
+  const live = { refresh: () => { calls.push("refresh"); } };
+  O.bump({ bump: () => { calls.push("bump"); } }, live);
+  O.bump({}, live);
+  O.bump(null, live);
+  assert.deepEqual(calls, ["bump", "refresh", "refresh"]);
+  assert.equal(O.bump({}, null), undefined);
+});

@@ -32,7 +32,7 @@ value is ignored. A client that does not show banners itself must not send it.
 | `GET /discover/agents` | — | `{agents: [{name, label, command, args, model_args, models, builtin, path?, on_path}], configured, llm_apis: [{name, provider, model, api_key_env, key_present}]}` — the agent CLIs prx knows and where the daemon found each one, plus the configured `llm_api` engines and whether each key variable is set in the daemon's environment (never the value). |
 | `GET /discover/repos` | — | `{repos: [{name, private}]}` — non-archived repositories the gh account can see (most recently pushed first, up to 500). |
 | `POST /review-mode` | `{mode: "off" \| "monitor" \| "review comment"}` | `{ok, changed, persisted, note?}` — sets `defaults.review_mode`; `persisted: false` when the file is broken (applied in memory only). |
-| `GET /history` | `?repo=org/repo&limit=N&before=RFC3339` | `{entries: [HistoryEntry]}` — newest first; corrupt lines skipped. Each entry carries an `event` tag (`new_pr`, `review_started`, `review_completed`, …); a client must skip a tag it does not know, as prx's own `HistoryEntry` does (it decodes as `unknown`). `before` pages back: only entries strictly older than that timestamp (invalid → `400`). |
+| `GET /history` | `?repo=org/repo&limit=N&before=RFC3339` | `{entries: [HistoryEntry]}` — newest first; corrupt lines skipped. Each entry carries an `event` tag (`new_pr`, `review_started`, `review_completed`, …); a client must skip a tag it does not know, as prx's own `HistoryEntry` does (it decodes as `unknown`). A `review_failed` entry says why: `kind` and `reason` (see [Failed reviews](#failed-reviews); both absent from entries written by older versions). `before` pages back: only entries strictly older than that timestamp (invalid → `400`). |
 | `GET /usage` | `?bucket=day\|week\|month&window=7d\|30d\|90d\|all&group=none\|engine\|repo\|pr\|session&repo=org/repo` | `{bucket, window, group, series: [{group, points: [{bucket_start, totals}]}], groups: [{group, totals}], overall, runs_without_usage}` — [token usage](../guides/token-usage.md) aggregated from history (defaults `day` / `30d` / `none`; invalid values → `400` listing the allowed ones). Local-date buckets (`week` = ISO, Monday start); points cover every bucket in the window. `totals` = the four token fields, `cost_usd` (reported costs only), `runs` (runs **with** usage), `runs_with_cost`, and the `review` / `summary` split; groups appear only when they have usage, and `runs_without_usage` counts the rest. |
 | `GET /insights` | `?repo=org/repo&days=N` | The [`Insights`](../guides/insights.md) payload itself, self-describing (no envelope). |
 
@@ -49,6 +49,49 @@ are disabled for it, so `POST /brief` would answer 422), and the PR's GitHub URL
 state icon distinguishes a comment-only verdict (💬) from an approved one (✅). CLI commands that mutate
 act as thin clients against this API when the daemon is up and fall back to in-process execution
 (with a warning) when it is not (all state + GitHub writes flow through the daemon).
+
+### Failed reviews
+
+When the last review of a PR failed, its `StatusEntry` says why until a review of that PR
+completes:
+
+```json
+{
+  "key": "acme/api#42",
+  "state": "pending",
+  "summary": "last review failed: engine timed out: agent timed out after 600s: claude -p",
+  "review_attempts": 2,
+  "last_failure": {
+    "at": "2026-11-20T10:00:00Z",
+    "kind": "engine_timeout",
+    "message": "agent timed out after 600s: claude -p",
+    "engine": "claude"
+  }
+}
+```
+
+- `last_failure` is absent when the last review did not fail, and from older daemons. `engine` is
+  absent when it is not known.
+- `review_attempts` counts the failed reviews in a row; it is `0` after a completed review and
+  from older daemons.
+- `kind` is one of `engine_not_found`, `engine_timeout`, `engine_failed`, `invalid_manifest`,
+  `engine_config`, `api_key_missing`, `llm_api`, `github_read` (the PR could not be read before the
+  engine ran), `github_post` (the review ran but could not be posted), `internal`, or `unknown`.
+  More kinds may be added: treat one you do not know as `unknown`.
+- `message` is one line of at most 300 characters, made safe to show: terminal escape sequences and
+  control characters are removed, and token-looking strings (`ghp_…`, `github_pat_…`, `sk-…`, the
+  credential after `Bearer`, long `…key=` / `…token=` values) are replaced with `[redacted]`. The
+  log carries the same text.
+
+The matching history line carries the same kind and text:
+
+```json
+{"event":"review_failed","ts":"2026-11-20T10:00:00Z","repo":"acme/api","number":42,"title":"…","author":"maya","agent":"claude","kind":"engine_timeout","reason":"agent timed out after 600s: claude -p"}
+```
+
+`prx status` prints the reason on a line under the PR's row, `prx history` appends it to
+`review failed`, and the daemon's failure banner reads `<key>: review failed — <message>` (cut to
+120 characters).
 
 ## GET /insights payload
 

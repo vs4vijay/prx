@@ -13,6 +13,7 @@ pub mod config_edit;
 pub mod daemon;
 pub mod discover;
 pub mod effects;
+pub mod failure;
 pub mod github;
 pub mod health;
 pub mod history;

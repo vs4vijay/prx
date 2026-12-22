@@ -12,6 +12,9 @@
   // Consecutive failed polls that make a repo "failing" (prx::health).
   const FAILING_AFTER = O.FAILING_AFTER;
   const RECENT_ROWS = 6;
+  // A failed run's reason in a Recent activity row (the tooltip has it all).
+  const REASON_CHARS = 60;
+  function clip(text, max) { return text.length > max ? text.slice(0, max - 1).trimEnd() + "\u2026" : text; }
   // The bridge calls one refresh makes. History asks for more rows than it
   // shows: Recent activity keeps only the latest event per PR.
   const QUERIES = {
@@ -26,9 +29,10 @@
   function dashboardModel(status, history, usage, usageError, now) {
     const prs = (status && status.prs) || [];
     const open = prs.filter(function (pr) { return !O.isTerminal(pr); });
-    // Changes requested before reviews in flight, then the newest review.
+    // Changes requested, then failed review runs, then reviews in flight;
+    // within each, the newest review.
     const attention = open.filter(O.needsAttention).sort(function (a, b) {
-      const rank = function (pr) { return pr.state === "reviewed_changes_requested" ? 0 : 1; };
+      const rank = function (pr) { return pr.state === "reviewed_changes_requested" ? 0 : O.stateOf(pr) === "failed" ? 1 : 2; };
       return rank(a) - rank(b) || (Date.parse(b.last_review_at || 0) || 0) - (Date.parse(a.last_review_at || 0) || 0) || O.compareKeys(a.key, b.key);
     });
     const paused = !!(status && status.paused_until && Date.parse(status.paused_until) > now);
@@ -45,15 +49,20 @@
       mode: { mode: status.review_mode || "review comment", label: O.modeLabel(status.review_mode), paused: paused,
         pausedUntil: paused ? status.paused_until : null, pause: O.pauseState(status, now) },
       attention: attention.slice(0, ATTENTION_ROWS).map(function (pr) {
-        return { key: pr.key, title: pr.title, state: O.stateLabel(pr), stateId: O.stateOf(pr), detail: pr.summary || "",
-          blocking: pr.state === "reviewed_changes_requested", pr: pr };
+        // A failed run says why in short ("Engine timed out"); the daemon's
+        // message is the row's tooltip.
+        const failed = O.stateOf(pr) === "failed" ? O.failureNote(pr, now) : null;
+        return { key: pr.key, title: pr.title, state: O.stateLabel(pr), stateId: O.stateOf(pr), detail: failed ? failed.title : pr.summary || "",
+          tip: failed ? failed.message : "", blocking: pr.state === "reviewed_changes_requested", pr: pr };
       }),
       attentionMore: Math.max(0, attention.length - ATTENTION_ROWS),
       // The latest event per PR (a "Review started" is dropped once the
       // same PR has a newer outcome).
       recent: latestPerPr((history && history.entries) || []).slice(0, RECENT_ROWS).map(function (e) {
         return { key: O.entryKey(e), title: e.title, when: O.ago(e.ts, now), ts: e.ts, text: O.eventSummary(e), event: e.event,
-          stateId: entryState(e) };
+          stateId: entryState(e),
+          // Why a review run failed, when the daemon recorded it.
+          reason: e.event === "review_failed" ? O.entryFailure(e).reason : "" };
       }),
       configError: (status && status.config_error) || null,
       sync: syncWarning(status, now),
@@ -66,6 +75,8 @@
         withoutUsage: usage.runs_without_usage || 0,
       } : null,
       usageUnsupported: !!usageError && usageError.kind === "unsupported",
+      // What a failed usage.get said (not for an older daemon without it).
+      usageError: usageError && usageError.kind !== "unsupported" ? String(usageError.message || "The daemon did not answer.") : "",
     };
   }
 
@@ -117,7 +128,7 @@
     return null;
   }
 
-  const api = { QUERIES: QUERIES, dashboardModel: dashboardModel, latestPerPr: latestPerPr, entryState: entryState, syncWarning: syncWarning };
+  const api = { QUERIES: QUERIES, dashboardModel: dashboardModel, latestPerPr: latestPerPr, entryState: entryState, syncWarning: syncWarning, clip: clip };
   if (node) { module.exports = api; return; }
 
   // ---- window -------------------------------------------------------------
@@ -136,6 +147,16 @@
   }
 
   function link(text, onclick) { return UI.button(text, onclick, "link small"); }
+
+  // A list row that opens its PR's page (pages-pr.js) when the key is one
+  // the window can open; a plain row otherwise (an odd key in history).
+  function prRow(app, key, children, title) {
+    const S = root.prxSchema;
+    if (S && S.prKeyValid(key) && app.openPr) {
+      return el("button", { type: "button", class: "list-row", title: title || null, onclick: function () { app.openPr(key); } }, children);
+    }
+    return el("div", { class: "list-row", title: title || null }, children);
+  }
 
   // Open Pull requests with a state filter preset.
   function toPrs(app, state) {
@@ -196,11 +217,11 @@
     ]));
     const attention = m.attention.length ? m.attention.map(function (a) {
       return el("div", { class: "attention-item" }, [
-        el("button", { type: "button", class: "list-row", onclick: toPrs(app, "attention") }, [
+        prRow(app, a.key, [
           O.pill(UI, a.stateId, a.state),
           el("span", { class: "list-main" }, [el("span", { class: "list-key", text: a.key }), el("span", { class: "list-title", text: a.title })]),
           el("span", { class: "list-aside", text: a.detail }),
-        ]),
+        ], a.tip),
         briefs.card(a.pr),
       ]);
     }) : [el("p", { class: "list-empty", text: "Nothing needs you right now." })];
@@ -210,11 +231,12 @@
       el("div", { class: "panel list" }, attention),
     ]));
     const recent = m.recent.length ? m.recent.map(function (r) {
-      return el("div", { class: "list-row" }, [
+      return prRow(app, r.key, [
         el("time", { class: "list-when", datetime: r.ts, text: r.when }),
         el("span", { class: "list-main" }, [el("span", { class: "list-key", text: r.key }), el("span", { class: "list-title", text: r.title })]),
-        el("span", { class: "list-aside" }, [r.stateId ? O.pill(UI, r.stateId, r.text) : el("span", { text: r.text })]),
-      ]);
+        el("span", { class: "list-aside" }, [r.stateId ? O.pill(UI, r.stateId, r.text) : el("span", { text: r.text }),
+          r.reason ? el("span", { class: "failure-reason", text: clip(r.reason, REASON_CHARS) }) : null]),
+      ], r.reason);
     }) : [el("p", { class: "list-empty", text: "No history yet. Reviews, skips and merges show up here as PRX sees them." })];
     nodes.push(el("section", {}, [
       el("div", { class: "section-head" }, [el("h2", { text: "Recent activity" }), link("History", function () { app.go("history"); })]),
@@ -226,6 +248,12 @@
         stat(m.week.tokensText, "Tokens", m.week.breakdown, function () { app.go("usage"); }),
         stat(m.week.cost || "—", "Reported cost", m.week.cost ? null : "No engine reported a cost", function () { app.go("usage"); }),
         stat(m.week.runs, "Runs", m.week.withoutUsage ? m.week.withoutUsage + " without usage data" : null, function () { app.go("usage"); }),
+      ]);
+    } else if (m.usageError) {
+      // Say what went wrong (as text) and offer another go.
+      usage = el("div", { class: "list-empty usage-error", role: "alert" }, [
+        el("p", { text: "Couldn't load token usage: " + m.usageError }),
+        UI.button("Try again", actions.retry, "small"),
       ]);
     } else {
       usage = el("p", { class: "list-empty" }, UI.rich(m.usageUnsupported ? "Update the PRX daemon to see token usage (it has no `/usage` endpoint yet)."
@@ -247,7 +275,7 @@
     function draw() {
       if (!last) return;
       body.replaceChildren.apply(body, build(app, dashboardModel(last[0], last[1], last[2].usage, last[2].error, Date.now()), briefs,
-        { pause: pause, config: last[3] }));
+        { pause: pause, config: last[3], retry: function () { live.refresh(); } }));
     }
     const briefs = root.prxBrief.controller(app, bridge, draw, function () { live.refresh(); });
     const live = O.poller(app, function () {

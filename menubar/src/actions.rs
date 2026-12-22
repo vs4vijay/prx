@@ -248,6 +248,10 @@ pub enum ReviewStep {
 /// Hands a [`PendingReview`] to the GUI thread.
 pub type ReviewConfirmer = Arc<dyn Fn(PendingReview) + Send + Sync>;
 
+/// Raises the banner of a failed action ([`failure_banner`]). Called on the
+/// action's background thread.
+pub type FailureNotifier = Arc<dyn Fn(crate::banners::Banner) + Send + Sync>;
+
 /// Runs menu actions and reports their outcome. Cheap to clone.
 #[derive(Clone)]
 pub struct ActionController {
@@ -266,6 +270,10 @@ pub struct ActionController {
     terminal: Arc<dyn TerminalLauncher>,
     /// The bundled `prx` a chat runs (injectable for tests).
     helper: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>,
+    /// Where the banner of a failed review / approve / block goes. `None`
+    /// by default, so a controller raises no banner unless the app (or a
+    /// test, with a recording one) asks for it.
+    failure_notifier: Option<FailureNotifier>,
 }
 
 impl ActionController {
@@ -277,7 +285,16 @@ impl ActionController {
             confirmer: None,
             terminal: Arc::new(SystemTerminal::default()),
             helper: Arc::new(crate::supervisor::bundled_prx),
+            failure_notifier: None,
         }
+    }
+
+    /// Raise a banner (through `notifier`) when a review, approve, block,
+    /// or unblock fails: the menu has closed by then, and the message line
+    /// only shows when it is opened again.
+    pub fn with_failure_notifier(mut self, notifier: FailureNotifier) -> Self {
+        self.failure_notifier = Some(notifier);
+        self
     }
 
     /// Ask the human (through `confirmer`) before a review with pre-flight
@@ -389,6 +406,11 @@ impl ActionController {
         };
         eprintln!("prx-menubar: action {id} -> {message}");
         (self.publish)(message);
+        if let (Err(error), Some(notify)) = (&result, &self.failure_notifier) {
+            if let Some(banner) = failure_banner(id, error) {
+                notify(banner);
+            }
+        }
         // After EVERY action: immediate refresh so the menu reflects the new
         // state from /status (also refreshes the last-poll line).
         let _ = self.refresh.send(PollerCommand::Refresh);
@@ -420,7 +442,7 @@ impl ActionController {
             }
             COPY_BRIEF_PREFIX => {
                 let client = daemon().await?;
-                let status = client.get_status().await.map_err(format_error)?;
+                let status = client.get_status().await.map_err(daemon_error)?;
                 copy_brief(&status, key, self.clipboard.as_ref())
             }
             BRIEF_PREFIX => request_brief(key).await,
@@ -433,7 +455,7 @@ impl ActionController {
             ),
             BLOCK_PREFIX => {
                 let client = daemon().await?;
-                let response = client.block(key).await.map_err(format_error)?;
+                let response = client.block(key).await.map_err(daemon_error)?;
                 Ok(summarize_mutation(
                     key,
                     "blocked (changes requested)",
@@ -442,7 +464,7 @@ impl ActionController {
             }
             UNBLOCK_PREFIX => {
                 let client = daemon().await?;
-                let response = client.unblock(key).await.map_err(format_error)?;
+                let response = client.unblock(key).await.map_err(daemon_error)?;
                 Ok(summarize_mutation(key, "unblocked", response))
             }
             MODE_OFF_ID => set_review_mode(ReviewMode::Off).await,
@@ -454,13 +476,13 @@ impl ActionController {
             PAUSE_4H_ID => pause(4.0).await,
             RESUME_ID => {
                 let client = daemon().await?;
-                let response = client.resume().await.map_err(format_error)?;
+                let response = client.resume().await.map_err(daemon_error)?;
                 Ok(summarize_pause(None, response))
             }
             PAUSE_PARENT_ID | REVIEW_WITH_PARENT_ID | MODE_PARENT_ID => Err(submenu_hint(action)),
             APPROVE_PREFIX => {
                 let client = daemon().await?;
-                let response = client.approve(key).await.map_err(format_error)?;
+                let response = client.approve(key).await.map_err(daemon_error)?;
                 Ok(summarize_mutation(key, "approval posted", response))
             }
             SNOOZE_1H => snooze(key, Some(1.0), false).await,
@@ -470,22 +492,22 @@ impl ActionController {
             SNOOZE_PARENT_ID => Err(submenu_hint(action)),
             IGNORE_PREFIX => {
                 let client = daemon().await?;
-                let response = client.ignore(key).await.map_err(format_error)?;
+                let response = client.ignore(key).await.map_err(daemon_error)?;
                 Ok(summarize_mutation(key, "ignored", response))
             }
             UNIGNORE_PREFIX => {
                 let client = daemon().await?;
-                let response = client.unignore(key).await.map_err(format_error)?;
+                let response = client.unignore(key).await.map_err(daemon_error)?;
                 Ok(summarize_mutation(key, "un-ignored", response))
             }
             UNSNOOZE_PREFIX => {
                 let client = daemon().await?;
-                let response = client.unsnooze(key).await.map_err(format_error)?;
+                let response = client.unsnooze(key).await.map_err(daemon_error)?;
                 Ok(summarize_mutation(key, "un-snoozed", response))
             }
             REVIEW_NOW_ID => {
                 let client = daemon().await?;
-                let response = client.review_now().await.map_err(format_error)?;
+                let response = client.review_now().await.map_err(daemon_error)?;
                 // Give the daemon's scheduler a moment so the refresh nudge
                 // that follows already carries the advanced last-poll time.
                 tokio::time::sleep(REVIEW_NOW_SETTLE).await;
@@ -681,7 +703,7 @@ pub fn daemon_error_text(error: &str) -> String {
 /// `POST /review-mode` from the menu's radio group (global default).
 async fn set_review_mode(mode: ReviewMode) -> Result<String, String> {
     let client = daemon().await?;
-    let response = client.set_review_mode(mode).await.map_err(format_error)?;
+    let response = client.set_review_mode(mode).await.map_err(daemon_error)?;
     summarize_review_mode(mode, response)
 }
 
@@ -718,7 +740,7 @@ async fn pause(hours: f64) -> Result<String, String> {
     let response = client
         .pause(Some(hours), None)
         .await
-        .map_err(format_error)?;
+        .map_err(daemon_error)?;
     Ok(summarize_pause(Some(hours), response))
 }
 
@@ -744,7 +766,7 @@ async fn snooze(key: &str, hours: Option<f64>, until_push: bool) -> Result<Strin
     let response = client
         .snooze(key, hours, until_push)
         .await
-        .map_err(format_error)?;
+        .map_err(daemon_error)?;
     Ok(summarize_mutation(key, "snoozed", response))
 }
 
@@ -752,6 +774,68 @@ async fn snooze(key: &str, hours: Option<f64>, until_push: bool) -> Result<Strin
 /// error type stays anonymous here (no anyhow dependency in the shell).
 fn format_error(error: impl std::fmt::Display) -> String {
     format!("{error:#}")
+}
+
+/// A daemon-call failure as the user reads it: the daemon's own text
+/// (`already approved`, `not a tracked PR`), without the client's
+/// `daemon returned 409 Conflict: ` prefix ([`daemon_error_text`]). A
+/// transport failure has no such prefix and stays whole.
+fn daemon_error(error: impl std::fmt::Display) -> String {
+    daemon_error_text(&format_error(error))
+}
+
+/// Banner length of a failed action's error text.
+const FAILURE_BANNER_CHARS: usize = 160;
+
+/// The banner for a failed action that would have written to GitHub or
+/// started a review (review, approve, block, unblock): its outcome line is
+/// only visible in the menu, which closed with the click. `None` for every
+/// other action (their failures stay on the message line). A click opens
+/// the PR's page in the window when the target is a PR key; a typed
+/// reference ("Review PR…") has no page.
+pub fn failure_banner(id: &str, error: &str) -> Option<crate::banners::Banner> {
+    let (what, target) = match review_action(id) {
+        Some(
+            ReviewAction::Plain(key)
+            | ReviewAction::NoPost(key)
+            | ReviewAction::Prompt(key)
+            | ReviewAction::Engine { key, .. },
+        ) => ("Review not started", key),
+        Some(ReviewAction::ReviewPr) => return None,
+        None => {
+            let (action, key) = id.split_once('|')?;
+            let what = match action {
+                APPROVE_PREFIX => "Approval not posted",
+                BLOCK_PREFIX => "Block not posted",
+                UNBLOCK_PREFIX => "Unblock failed",
+                _ => return None,
+            };
+            (what, key.to_string())
+        }
+    };
+    let body = format!(
+        "{what}: {}",
+        crate::model::truncate_summary(error, FAILURE_BANNER_CHARS)
+    );
+    let target = target.trim();
+    if !crate::settings::assets::is_pr_key(target) {
+        return Some(crate::banners::Banner {
+            key: String::new(),
+            title: "PRX".to_string(),
+            body,
+            sound: None,
+            url: None,
+            page: None,
+        });
+    }
+    Some(crate::banners::Banner {
+        key: target.to_string(),
+        title: format!("PRX \u{2014} {target}"),
+        body,
+        sound: None,
+        url: github_url(target).ok(),
+        page: Some(crate::settings::assets::pr_page(target)),
+    })
 }
 
 /// The message line for "Check GitHub now": the daemon's note
@@ -1736,6 +1820,153 @@ pub(crate) mod tests {
         assert_eq!(
             brief_error_text("daemon returned 404 Not Found: org/repo#13 is not a tracked PR"),
             "org/repo#13 is not a tracked PR"
+        );
+    }
+
+    /// A failed mutation shows the daemon's own text, without the client's
+    /// `daemon returned 409 Conflict: ` prefix; a transport failure (no
+    /// such prefix) is shown whole.
+    #[test]
+    fn mutation_failures_show_the_daemon_text_without_the_transport_prefix() {
+        let (dir, _requests) = fake_daemon(|path| match path {
+            "/approve" => r#"409:{"error":"org/r#5 is merged \u2014 nothing to approve"}"#.into(),
+            "/snooze" => r#"400:{"error":"hours must be above zero"}"#.into(),
+            _ => r#"409:{"error":"org/r#5 is not a tracked PR"}"#.into(),
+        });
+        let results: Vec<Result<String, String>> = with_data_dir(&dir, || {
+            [
+                "approve|org/r#5",
+                "snooze:1|org/r#5",
+                "block|org/r#5",
+                "unblock|org/r#5",
+                "ignore|org/r#5",
+                "unignore|org/r#5",
+                "unsnooze|org/r#5",
+                "resume",
+                "pause:1h",
+                "mode:off",
+            ]
+            .iter()
+            .map(|id| block_on_test(controller().perform(id)))
+            .collect()
+        });
+        assert_eq!(
+            results[0],
+            Err("org/r#5 is merged \u{2014} nothing to approve".to_string())
+        );
+        assert_eq!(results[1], Err("hours must be above zero".to_string()));
+        for result in &results[2..] {
+            assert_eq!(result, &Err("org/r#5 is not a tracked PR".to_string()));
+        }
+        assert_eq!(
+            daemon_error("daemon request failed: connection refused"),
+            "daemon request failed: connection refused"
+        );
+    }
+
+    /// Which failures banner: a review, approve, block, or unblock that did
+    /// not go through. The click opens the PR's page; a typed reference
+    /// that is no PR key has none.
+    #[test]
+    fn failure_banners_cover_reviews_and_github_writes_only() {
+        let banner = failure_banner("approve|org/r#5", "org/r#5 is merged").unwrap();
+        assert_eq!(banner.key, "org/r#5");
+        assert_eq!(banner.title, "PRX \u{2014} org/r#5");
+        assert_eq!(banner.body, "Approval not posted: org/r#5 is merged");
+        assert_eq!(
+            banner.page,
+            Some(crate::settings::assets::pr_page("org/r#5"))
+        );
+        assert_eq!(
+            banner.url.as_deref(),
+            Some("https://github.com/org/r/pull/5")
+        );
+        for (id, what) in [
+            ("review|org/r#5", "Review not started: x"),
+            ("review-nopost|org/r#5", "Review not started: x"),
+            ("review-engine|codex|org/r#5", "Review not started: x"),
+            ("review-prompt|org/r#5", "Review not started: x"),
+            ("block|org/r#5", "Block not posted: x"),
+            ("unblock|org/r#5", "Unblock failed: x"),
+        ] {
+            let banner = failure_banner(id, "x").unwrap_or_else(|| panic!("{id}"));
+            assert_eq!(
+                (banner.key.as_str(), banner.body.as_str()),
+                ("org/r#5", what)
+            );
+        }
+        // "Review PR…" with a typed reference: no PR page to open.
+        let typed = failure_banner("review-prompt| 42 ", "42 is ambiguous").unwrap();
+        assert_eq!((typed.key.as_str(), typed.title.as_str()), ("", "PRX"));
+        assert_eq!((typed.url, typed.page), (None, None));
+        // A long error is one capped line.
+        let long = failure_banner("approve|org/r#5", &format!("a\nb {}", "x".repeat(400))).unwrap();
+        assert!(
+            long.body.starts_with("Approval not posted: a b x"),
+            "{}",
+            long.body
+        );
+        assert_eq!(
+            long.body.chars().count(),
+            "Approval not posted: ".chars().count() + FAILURE_BANNER_CHARS
+        );
+        for id in [
+            "brief|org/r#5",
+            "snooze:1|org/r#5",
+            "ignore|org/r#5",
+            "open|org/r#5",
+            "copy-brief|org/r#5",
+            "chat|org/r#5",
+            "review-now",
+            "review-pr",
+            "mode:off",
+            "pause:1h",
+            "resume",
+        ] {
+            assert!(failure_banner(id, "x").is_none(), "{id}");
+        }
+    }
+
+    /// A failed approve raises one banner through the injected notifier (a
+    /// recording one here: no test raises a real banner) besides its ⚠
+    /// line; a failed brief and a successful approve raise none, and a
+    /// controller without a notifier raises nothing.
+    #[test]
+    fn a_failed_github_write_raises_a_banner_through_the_notifier() {
+        let (dir, _requests) = fake_daemon(|path| match path {
+            "/approve" => r#"409:{"error":"org/r#5 is merged"}"#.into(),
+            "/brief" => r#"409:{"error":"already running"}"#.into(),
+            _ => r#"{"ok":true,"changed":true}"#.into(),
+        });
+        let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let raised = Arc::new(std::sync::Mutex::new(Vec::<crate::banners::Banner>::new()));
+        let (sink, record) = (lines.clone(), raised.clone());
+        let controller = ActionController::new(
+            std::sync::mpsc::channel().0,
+            Arc::new(move |line: String| sink.lock().unwrap().push(line)),
+        )
+        .with_failure_notifier(Arc::new(move |banner| record.lock().unwrap().push(banner)));
+        with_data_dir(&dir, || {
+            controller.run("approve|org/r#5");
+            controller.run("brief|org/r#5");
+            controller.run("unblock|org/r#5");
+        });
+        assert_eq!(
+            *lines.lock().unwrap(),
+            [
+                "\u{26a0} org/r#5 is merged",
+                "\u{26a0} already running",
+                "\u{2713} org/r#5: unblocked"
+            ]
+        );
+        let raised = raised.lock().unwrap().clone();
+        assert_eq!(raised.len(), 1, "{raised:?}");
+        assert_eq!(raised[0].key, "org/r#5");
+        assert_eq!(raised[0].body, "Approval not posted: org/r#5 is merged");
+        assert!(
+            ActionController::new(std::sync::mpsc::channel().0, Arc::new(|_| {}))
+                .failure_notifier
+                .is_none()
         );
     }
 

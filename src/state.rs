@@ -8,6 +8,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::failure::FailureKind;
+
 pub const SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Error)]
@@ -100,6 +102,13 @@ pub struct PrRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_manifest: Option<PathBuf>,
     pub review_attempts: u32,
+    /// Why the last review of this PR failed: set by the machine's
+    /// `ReviewFailed` transition, cleared when a review completes (and on a
+    /// fresh cycle after a reopen). The message is already sanitised
+    /// ([`crate::failure::sanitize_failure`]): no secrets, one line, capped.
+    /// Additive and serde-defaulted (schema stays v1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<ReviewFailure>,
     pub diff_too_large: bool,
     /// Why prx is not reviewing this PR, in a few words, decided where the
     /// skip was decided: the matched rule for `skip_reason: config`
@@ -130,6 +139,21 @@ pub struct PrRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub human_approved_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Why a review failed, as kept on the PR's record and reported by
+/// `/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewFailure {
+    /// When the failure was recorded.
+    pub at: DateTime<Utc>,
+    pub kind: FailureKind,
+    /// The sanitised failure text: one line, no secrets, at most
+    /// [`crate::failure::FAILURE_MAX_CHARS`] characters.
+    pub message: String,
+    /// The engine the failed run used, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
 }
 
 /// The origin of a PR's retained review session (Review Chat, design C1).
@@ -413,6 +437,7 @@ mod tests {
             review_session_info: None,
             last_manifest: None,
             review_attempts: 0,
+            last_failure: None,
             diff_too_large: false,
             skip_detail: None,
             human_approved_at: None,
@@ -928,6 +953,12 @@ mod tests {
         rec.nit_count = 4;
         rec.review_session = Some("sess".into());
         rec.review_attempts = 2;
+        rec.last_failure = Some(ReviewFailure {
+            at: Utc::now(),
+            kind: FailureKind::EngineTimeout,
+            message: "agent timed out after 600s: claude".into(),
+            engine: Some("claude".into()),
+        });
         rec.diff_too_large = true;
         rec.human_approved_at = Some(Utc::now());
         let mut state = StateFile {
@@ -939,5 +970,43 @@ mod tests {
         store.save(&state).unwrap();
         assert_eq!(store.load().unwrap(), state);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `last_failure` is additive: absent when there is none, absent from
+    /// older files, and its wire shape is the documented one.
+    #[test]
+    fn last_failure_is_additive_and_has_the_documented_shape() {
+        let mut rec = sample_record("org/repo", 22);
+        let json = serde_json::to_value(&rec).unwrap();
+        assert!(json.get("last_failure").is_none(), "{json}");
+        // An older file has no such key.
+        let old: PrRecord = serde_json::from_value(json).unwrap();
+        assert_eq!(old.last_failure, None);
+
+        rec.last_failure = Some(ReviewFailure {
+            at: "2026-11-20T10:00:00Z".parse().unwrap(),
+            kind: FailureKind::EngineTimeout,
+            message: "agent timed out after 600s: claude".into(),
+            engine: Some("claude".into()),
+        });
+        let json = serde_json::to_value(&rec).unwrap();
+        assert_eq!(
+            json["last_failure"],
+            serde_json::json!({
+                "at": "2026-11-20T10:00:00Z",
+                "kind": "engine_timeout",
+                "message": "agent timed out after 600s: claude",
+                "engine": "claude",
+            })
+        );
+        assert_eq!(serde_json::from_value::<PrRecord>(json).unwrap(), rec);
+
+        // A kind from a newer build reads as unknown; no engine is fine.
+        let failure: ReviewFailure = serde_json::from_str(
+            r#"{"at":"2026-11-20T10:00:00Z","kind":"from_the_future","message":"m"}"#,
+        )
+        .unwrap();
+        assert_eq!(failure.kind, FailureKind::Unknown);
+        assert_eq!(failure.engine, None);
     }
 }

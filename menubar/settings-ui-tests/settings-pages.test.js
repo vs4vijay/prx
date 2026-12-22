@@ -94,28 +94,112 @@ test("General: an unset review mode shows the default selected and tagged", asyn
   assert.deepEqual(merged.page.querySelectorAll(".mode-card").map((c) => c.querySelector("input").checked), [false, true, false]);
 });
 
-test("General: the pause panel reads the daemon, refreshes on its own timer, and stops when left", async () => {
+test("General: the pause panel reads the daemon and follows the shell's refreshes, with no timer of its own", async () => {
   let paused;
   const w = await X.open("general", { "status.get": () => X.status((s) => { if (paused) s.paused_until = paused; }) });
   const title = () => w.page.querySelector(".pause-section .pause-title").textContent;
   assert.equal(title(), "Not paused");
+  assert.equal(w.calls("status.get").length, 1, "one read when the page opens");
+  assert.deepEqual(w.intervals.map((i) => i.ms), [10000], "only the shell's poll");
+  // The host's push after a daemon poll.
   paused = new Date(X.NOW + 45 * X.MIN).toISOString();
-  tick(w, 30000);
+  w.window.prxApp.refresh();
   await w.settle();
   assert.equal(title(), "Paused, 45m left");
   assert.ok(button(w.page.querySelector(".pause-section"), "Resume reviews"));
+  // The shell's 10 s poll.
+  paused = undefined;
+  tick(w, 10000);
+  await w.settle();
+  assert.equal(title(), "Not paused");
+  // The Refresh button (the form is clean, so the page is drawn again).
+  paused = new Date(X.NOW + 20 * X.MIN).toISOString();
+  await w.window.prxApp.refreshNow();
+  await w.settle();
+  assert.equal(title(), "Paused, 20m left");
   // Pause is not a setting: nothing became dirty.
   assert.equal(w.window.prxApp.app.isDirty(), false);
-  const calls = w.calls("status.get").length;
+  // On another page the status still feeds the daemon indicator, and the
+  // panel that was left is not drawn again.
+  const left = w.page.querySelector(".pause-slot");
   w.window.prxApp.go("review");
-  tick(w, 30000);
+  paused = undefined;
+  tick(w, 10000);
   await w.settle();
-  assert.equal(w.calls("status.get").length, calls, "a page that was left stops asking");
+  assert.equal(left.querySelector(".pause-title").textContent, "Paused, 20m left");
+  assert.equal(w.byId("daemon").textContent, "Daemon running");
   // Offline: the pause is unknown, and the form still works.
   const off = await X.open("general", { "status.get": X.offline });
   assert.equal(off.page.querySelector(".pause-section .pause-title").textContent, "Pause unknown");
+  assert.match(off.page.querySelector(".pause-section .help").textContent, /isn't running/);
   assert.equal(off.page.querySelector(".pause-section .pause-select"), null);
   assert.equal(X.field(off, "defaults.poll_interval_minutes").value, "10");
+  assert.equal(off.byId("daemon").textContent, "Daemon not running");
+});
+
+test("General: a pause that can't be read says what the daemon answered, not that it isn't running", async () => {
+  let fail = true;
+  const w = await X.open("general", { "status.get": () => { if (fail) throw bridgeError("daemon", "state file is corrupt"); return X.status(); } });
+  const section = w.page.querySelector(".pause-section");
+  assert.equal(section.querySelector(".pause-title").textContent, "Pause unknown");
+  assert.equal(section.querySelector(".pause-read-error").textContent, "Couldn't read the pause: state file is corrupt");
+  assert.equal(withText(section, "The PRX daemon isn't running, so its pause can't be read.").length, 0);
+  // The daemon answered, so the indicator does not say it stopped.
+  assert.notEqual(w.byId("daemon").textContent, "Daemon not running");
+  fail = false;
+  button(section, "Try again").click();
+  await w.settle();
+  assert.equal(section.querySelector(".pause-title").textContent, "Not paused");
+  assert.equal(section.querySelector(".pause-read-error"), null);
+});
+
+test("General: pausing and resuming show at once and are read again over the next seconds", async () => {
+  let paused;
+  const w = await X.open("general", {
+    "status.get": () => X.status((s) => { if (paused) s.paused_until = paused; }),
+    "pause.start": () => { paused = new Date(X.NOW + 60 * X.MIN).toISOString(); return { ok: true }; },
+    "pause.resume": () => { paused = undefined; return { ok: true }; },
+  });
+  const section = () => w.page.querySelector(".pause-section");
+  X.pickOption(w, section().querySelector(".pause-select .select-trigger") || section().querySelector(".select-trigger"), "For 1 hour");
+  await w.settle();
+  assert.deepEqual(w.calls("pause.start"), [{ hours: 1 }]);
+  assert.equal(section().querySelector(".pause-title").textContent, "Paused, 1h left");
+  // app.bump(): three more reads while General stays open.
+  const reads = w.calls("status.get").length;
+  w.runTimers();
+  await w.settle();
+  assert.ok(w.calls("status.get").length > reads);
+  button(section(), "Resume reviews").click();
+  await w.settle();
+  assert.equal(w.calls("pause.resume").length, 1);
+  assert.equal(section().querySelector(".pause-title").textContent, "Not paused");
+  assert.equal(w.window.prxApp.app.isDirty(), false);
+});
+
+test("General: an app that does not answer app.info gets one error for the PRX app section", async () => {
+  let fail = true;
+  const w = await X.open("general", { "app.info": () => {
+    if (fail) throw bridgeError("daemon", "the app is busy");
+    return { bundle: "/Applications/PRX.app", login_item: { enabled: true, this_app: true }, cli: { state: "missing", link: "/usr/local/bin/prx" } };
+  } });
+  const section = w.page.querySelectorAll("section").find((s) => s.querySelector("h2").textContent === "PRX app");
+  const error = section.querySelector(".app-section-error");
+  assert.equal(error.hidden, false);
+  assert.equal(error.getAttribute("role"), "alert");
+  assert.equal(error.querySelector(".banner-text").textContent, "Couldn't read these from the PRX app: the app is busy");
+  // Not in a row's own error slot, and both controls stay off.
+  section.querySelectorAll(".row .field-error").forEach((e) => assert.deepEqual([e.hidden, e.textContent], [true, ""]));
+  assert.equal(w.byId("app-login-item").disabled, true);
+  assert.equal(withText(section, "Install command-line tool…").find((n) => n.tagName === "BUTTON").disabled, true);
+  // The rest of General works, and Try again fills the section in.
+  assert.equal(X.field(w, "defaults.poll_interval_minutes").value, "10");
+  fail = false;
+  button(error, "Try again").click();
+  await w.settle();
+  assert.equal(error.hidden, true);
+  assert.equal(w.byId("app-login-item").disabled, false);
+  assert.equal(w.byId("app-login-item").checked, true);
 });
 
 // ---- Review ---------------------------------------------------------------------

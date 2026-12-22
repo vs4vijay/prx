@@ -1656,21 +1656,27 @@ enum PollMode {
 async fn scheduler_loop(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
     let mut ticker = tokio::time::interval(shared.options.tick);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The poll passes watch shutdown through their own receiver: one that
+    // gives up waiting for the state lock leaves the notification unseen on
+    // `shutdown`, so the loop below still breaks on it.
+    let mut poll_shutdown = shutdown.clone();
     if shared.options.startup_poll {
-        poll_repos(&shared, PollMode::All).await;
+        poll_repos(&shared, PollMode::All, &mut poll_shutdown).await;
     }
     loop {
         tokio::select! {
             _ = shutdown.changed() => break,
-            _ = ticker.tick() => poll_repos(&shared, PollMode::Due).await,
+            _ = ticker.tick() => poll_repos(&shared, PollMode::Due, &mut poll_shutdown).await,
             _ = shared.poll_requested.notified() => {
                 // D1: review-now (menu "Refresh now") implies a reload check,
                 // run first so the poll already covers newly added repos.
                 let _ = shared.check_config_file().await;
-                poll_repos(&shared, PollMode::All).await;
+                poll_repos(&shared, PollMode::All, &mut poll_shutdown).await;
             }
             // Added repos have no next_poll yet, so a Due pass polls them.
-            _ = shared.config_applied.notified() => poll_repos(&shared, PollMode::Due).await,
+            _ = shared.config_applied.notified() => {
+                poll_repos(&shared, PollMode::Due, &mut poll_shutdown).await
+            }
         }
     }
 }
@@ -1704,7 +1710,13 @@ async fn config_reload_loop(shared: Arc<Shared>, mut shutdown: watch::Receiver<b
 /// only runs at schedule ticks — the tick also forces a fresh poll so the
 /// scan sees current state; cooldowns and skip rules still decide which PRs
 /// are due there.
-async fn poll_repos(shared: &Arc<Shared>, mode: PollMode) {
+///
+/// A running review holds the state lock until it ends, so the pass also
+/// watches `shutdown` while it waits for the lock and returns at once when
+/// the daemon is stopping: a graceful stop must not wait out an agent run.
+/// Only the wait is abandoned; a sync that has the lock always runs to its
+/// save.
+async fn poll_repos(shared: &Arc<Shared>, mode: PollMode, shutdown: &mut watch::Receiver<bool>) {
     let now = (shared.options.clock)();
     let mut due_jobs = Vec::new();
     // One config snapshot per pass; a reload mid-pass applies from the next.
@@ -1723,8 +1735,16 @@ async fn poll_repos(shared: &Arc<Shared>, mode: PollMode) {
             continue;
         }
         let deps = EffectsDeps::for_repo(&shared.deps.notifier, &live.tiers, repo);
+        // Stopping (the flag stays set once a pass has seen the change).
+        if *shutdown.borrow() {
+            return;
+        }
         let outcome = {
-            let mut state = shared.lock_state().await;
+            let mut state = tokio::select! {
+                biased;
+                state = shared.lock_state() => state,
+                _ = shutdown.changed() => return,
+            };
             match status::sync_repo(&shared.deps.gh, repo, &mut state, now, &deps).await {
                 Ok(()) => {
                     state.last_poll = Some(now);
@@ -2048,7 +2068,14 @@ async fn execute_job(shared: Arc<Shared>, job: Job, permit: tokio::sync::OwnedSe
     if let Some(reason) = unusable {
         let outcome = {
             let mut state = shared.lock_state().await;
-            let result = pipeline.fail_before_run(&mut state, &job.key, reason).await;
+            let result = pipeline
+                .fail_before_run(
+                    &mut state,
+                    &job.key,
+                    review::FailureKind::EngineConfig,
+                    reason,
+                )
+                .await;
             shared.publish(&state);
             result
         };
@@ -2104,7 +2131,36 @@ async fn execute_job(shared: Arc<Shared>, job: Job, permit: tokio::sync::OwnedSe
             }
         }
         Ok(other) => tracing::info!("{}: {:?}", job.key, other),
-        Err(e) => tracing::warn!("{}: review failed: {e:#}", job.key),
+        // The PR could not be read before the engine ran: without a record
+        // of it the PR would read "ready for review" forever with the
+        // reason only in the log. Recorded like any failed review (state,
+        // history, banner; the cooldown restarts, so no hot loop).
+        // Refusals (skipped, already in review, nothing to review) carry no
+        // marker and are only logged.
+        Err(e) => match e.downcast_ref::<review::PreRunFailure>().copied() {
+            Some(pre) => {
+                let recorded = {
+                    let mut state = shared.lock_state().await;
+                    let result = pipeline
+                        .fail_before_run(&mut state, &job.key, pre.kind, format!("{e:#}"))
+                        .await;
+                    shared.publish(&state);
+                    result
+                };
+                if let Err(unrecorded) = recorded {
+                    tracing::warn!(
+                        "{}: review failed: {}; not recorded: {unrecorded:#}",
+                        job.key,
+                        review::sanitize_failure(&format!("{e:#}"))
+                    );
+                }
+            }
+            None => tracing::warn!(
+                "{}: review failed: {}",
+                job.key,
+                review::sanitize_failure(&format!("{e:#}"))
+            ),
+        },
     }
     finish_job(&shared, &job, permit).await;
 }
@@ -2988,6 +3044,26 @@ mod tests {
         assert_eq!(shared.semaphore.available_permits(), 1);
         shutdown_tx.send(true).unwrap();
         drainer.await.unwrap();
+    }
+
+    /// A review holds the state lock for its whole run. A poll pass waiting
+    /// for that lock gives up when the daemon is told to stop, so a graceful
+    /// stop does not wait out the agent.
+    #[tokio::test]
+    async fn scheduler_stops_while_a_poll_waits_for_the_state_lock() {
+        let shared = queue_shared("stop-locked", 1);
+        let held = shared.lock_state().await;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let scheduler = tokio::spawn(scheduler_loop(shared.clone(), shutdown_rx));
+        // The startup poll reaches the lock and waits there.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!scheduler.is_finished());
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), scheduler)
+            .await
+            .expect("the scheduler must not wait for the state lock")
+            .unwrap();
+        drop(held);
     }
 
     // ---------------------------------------- poll cadence (A7, D11)

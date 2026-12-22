@@ -9,7 +9,12 @@
 //!             {"id": 2, "method": "app.login_item.set",  "params": {"enabled": true}}
 //!             {"id": 3, "method": "app.cli.install",     "params": {}}
 //!             {"id": 4, "method": "app.review_chat.open", "params": {"key": "org/repo#13"}}
+//!             {"id": 5, "method": "app.refresh",         "params": {}}
 //! ```
+//!
+//! `app.refresh` (the window's Refresh) answers `{refreshed: true}`; the
+//! bridge then nudges the menu's poller ([`is_refresh`]), so the menu bar
+//! re-reads the daemon at the same moment the page does.
 //!
 //! `app.review_chat.open` (openspec change `review-chat`) opens a terminal
 //! window running the bundled `prx chat <key>` and answers `{opened: key}`.
@@ -32,6 +37,13 @@ pub fn is_app_message(body: &str) -> bool {
         .is_some_and(|method| method.starts_with("app."))
 }
 
+/// Is this JS message `app.refresh` (the window's manual refresh)?
+pub fn is_refresh(body: &str) -> bool {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .is_some_and(|v| v.get("method").and_then(Value::as_str) == Some("app.refresh"))
+}
+
 /// Handle one `app.*` message (blocking; run it off the main thread).
 pub fn handle(body: &str) -> Response {
     let message: Value = serde_json::from_str(body).unwrap_or(Value::Null);
@@ -39,6 +51,10 @@ pub fn handle(body: &str) -> Response {
     let method = message.get("method").and_then(Value::as_str).unwrap_or("");
     let params = message.get("params").cloned().unwrap_or(Value::Null);
     eprintln!("prx-menubar: settings bridge {method} (id {id})");
+    if method == "app.refresh" {
+        // Nothing to do here: the bridge nudges the menu's poller.
+        return Response::success(id, json!({ "refreshed": true }));
+    }
     let context = Context::current();
     let result = match method {
         "app.info" => Ok(info(&context)),
@@ -373,6 +389,25 @@ mod tests {
         );
         assert_eq!(hostile["ok"], false);
         assert_eq!(hostile["error"]["kind"], "rejected");
+    }
+
+    /// `app.refresh` is an app method that always answers ok (with or
+    /// without params); only it is the refresh.
+    #[test]
+    fn refresh_answers_ok_and_is_recognised() {
+        for body in [
+            r#"{"id":7,"method":"app.refresh","params":{}}"#,
+            r#"{"id":7,"method":"app.refresh"}"#,
+        ] {
+            assert!(is_app_message(body));
+            assert!(is_refresh(body));
+            let reply = serde_json::to_value(handle(body)).unwrap();
+            assert_eq!(reply["id"], 7);
+            assert_eq!(reply["ok"], true);
+            assert_eq!(reply["result"]["refreshed"], true);
+        }
+        assert!(!is_refresh(r#"{"id":1,"method":"app.info","params":{}}"#));
+        assert!(!is_refresh("garbage"));
     }
 
     #[test]

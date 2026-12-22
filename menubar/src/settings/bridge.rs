@@ -747,10 +747,31 @@ impl<B: Backend> Bridge<B> {
         // touch the daemon: they have their own module.
         if super::app_bridge::is_app_message(body) {
             let deliver = Arc::clone(&self.deliver);
+            // `app.refresh` (the window's Refresh): the menu re-reads the
+            // daemon now too, like after any state change.
+            let on_refresh = self
+                .on_effect
+                .clone()
+                .filter(|_| super::app_bridge::is_refresh(body));
+            let id = super::browser_bridge::id_of(body);
             let body = body.to_string();
-            let _ = std::thread::Builder::new()
+            let spawned = std::thread::Builder::new()
                 .name("prx-settings-app".into())
-                .spawn(move || deliver(super::app_bridge::handle(&body)));
+                .spawn(move || {
+                    let reply = super::app_bridge::handle(&body);
+                    if let (true, Some(on_effect)) = (reply.ok, &on_refresh) {
+                        on_effect(Effect::State);
+                    }
+                    deliver(reply);
+                });
+            // Exactly one reply per message: without one the page's
+            // promise would stay pending for good.
+            if let Err(error) = spawned {
+                (self.deliver)(Response::failure(
+                    id,
+                    BridgeError::new("app", format!("cannot start bridge worker: {error}")),
+                ));
+            }
             return;
         }
         // Browser picker (design W1): AppKit discovery and test opens run
@@ -764,10 +785,17 @@ impl<B: Backend> Bridge<B> {
                 }
             }
             let deliver = Arc::clone(&self.deliver);
+            let id = super::browser_bridge::id_of(body);
             let body = body.to_string();
-            let _ = std::thread::Builder::new()
+            let spawned = std::thread::Builder::new()
                 .name("prx-settings-browsers".into())
                 .spawn(move || deliver(super::browser_bridge::handle(&body)));
+            if let Err(error) = spawned {
+                (self.deliver)(Response::failure(
+                    id,
+                    BridgeError::new("app", format!("cannot start bridge worker: {error}")),
+                ));
+            }
             return;
         }
         let (id, call) = match parse(body) {
@@ -927,6 +955,42 @@ mod tests {
         bridge.handle(r#"{"id": 4, "method": "pause.resume"}"#);
         assert!(recv(&rx).ok);
         assert_eq!(*effects.lock().unwrap(), [Effect::Config, Effect::State]);
+    }
+
+    /// The window's Refresh (`app.refresh`) answers ok and reports a state
+    /// effect, so the menu's poller polls at once; other `app.*` calls
+    /// report nothing.
+    #[test]
+    fn app_refresh_answers_ok_and_nudges_the_menu() {
+        let (tx, rx) = mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let effects = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&effects);
+        let bridge = Bridge::new(
+            Fake,
+            Arc::new(move |reply| {
+                let _ = tx.lock().unwrap().send(reply);
+            }),
+        )
+        .with_on_effect(Arc::new(move |effect| seen.lock().unwrap().push(effect)));
+
+        bridge.handle(r#"{"id": 31, "method": "app.refresh", "params": {}}"#);
+        let reply = recv(&rx);
+        assert_eq!(reply.id, json!(31));
+        assert!(reply.ok, "{reply:?}");
+        assert_eq!(*effects.lock().unwrap(), [Effect::State]);
+
+        // An unknown app method fails and reports nothing.
+        bridge.handle(r#"{"id": 32, "method": "app.nope", "params": {}}"#);
+        let reply = recv(&rx);
+        assert_eq!(reply.id, json!(32));
+        assert!(!reply.ok);
+        assert_eq!(*effects.lock().unwrap(), [Effect::State]);
+
+        // Without an effect handler the refresh still answers.
+        let (plain, rx) = super::tests::bridge();
+        plain.handle(r#"{"id": 33, "method": "app.refresh"}"#);
+        assert!(recv(&rx).ok);
     }
 
     #[test]

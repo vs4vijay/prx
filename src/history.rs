@@ -12,6 +12,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::failure::FailureKind;
 use crate::machine::HistoryEvent;
 use crate::state::{PrRecord, Verdict};
 pub use crate::usage::TokenUsage;
@@ -125,6 +126,15 @@ pub enum HistoryEntry {
         /// included); absent when unknown.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<TokenUsage>,
+        /// What kind of failure it was; absent from entries written before
+        /// failures were recorded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<FailureKind>,
+        /// Why the review failed: the sanitised text also kept in
+        /// `PrRecord.last_failure` (one line, no secrets, capped). Absent
+        /// from entries written before failures were recorded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     ReviewSkipped {
         ts: DateTime<Utc>,
@@ -227,7 +237,7 @@ impl HistoryEntry {
                 usage: None,
                 summary_usage: None,
             },
-            HistoryEvent::ReviewFailed => HistoryEntry::ReviewFailed {
+            HistoryEvent::ReviewFailed { kind, reason } => HistoryEntry::ReviewFailed {
                 ts: now,
                 repo,
                 number,
@@ -235,6 +245,8 @@ impl HistoryEntry {
                 author,
                 agent,
                 usage: None,
+                kind: Some(*kind),
+                reason: Some(reason.clone()),
             },
             HistoryEvent::ReviewSkipped { reason } => HistoryEntry::ReviewSkipped {
                 ts: now,
@@ -629,6 +641,13 @@ mod tests {
     use super::*;
     use crate::state::PrState;
 
+    fn failed_event() -> HistoryEvent {
+        HistoryEvent::ReviewFailed {
+            kind: FailureKind::EngineTimeout,
+            reason: "agent timed out after 600s: claude".into(),
+        }
+    }
+
     fn rec() -> PrRecord {
         PrRecord {
             repo: "org/one".into(),
@@ -655,6 +674,7 @@ mod tests {
             review_session_info: None,
             last_manifest: None,
             review_attempts: 0,
+            last_failure: None,
             diff_too_large: false,
             skip_detail: None,
             human_approved_at: None,
@@ -751,7 +771,7 @@ mod tests {
                 Utc::now(),
             ),
             HistoryEntry::from_effect(
-                &HistoryEvent::ReviewFailed,
+                &failed_event(),
                 &r,
                 Some("claude"),
                 None,
@@ -971,8 +991,7 @@ mod tests {
         let r = rec();
         let now = Utc::now();
         assert_eq!(
-            HistoryEntry::from_effect(&HistoryEvent::ReviewFailed, &r, None, None, Vec::new(), now)
-                .ts(),
+            HistoryEntry::from_effect(&failed_event(), &r, None, None, Vec::new(), now).ts(),
             now
         );
         assert_eq!(
@@ -1203,7 +1222,7 @@ mod tests {
                 Vec::new(),
                 now,
             ),
-            HistoryEntry::from_effect(&HistoryEvent::ReviewFailed, &r, None, None, Vec::new(), now),
+            HistoryEntry::from_effect(&failed_event(), &r, None, None, Vec::new(), now),
             HistoryEntry::from_effect(
                 &HistoryEvent::ReviewSkipped { reason: "x".into() },
                 &r,
@@ -1241,6 +1260,47 @@ mod tests {
         assert_eq!(serde_json::from_str::<HistoryEntry>(&line).unwrap(), entry);
     }
 
+    /// A failed review's history line says why: `kind` and `reason` are
+    /// written by `from_effect`, round-trip, and a kind from a newer build
+    /// reads as unknown instead of failing the line.
+    #[test]
+    fn a_failed_review_records_its_kind_and_reason() {
+        let entry = HistoryEntry::from_effect(
+            &failed_event(),
+            &rec(),
+            Some("claude"),
+            None,
+            Vec::new(),
+            "2026-09-01T10:00:00Z".parse().unwrap(),
+        );
+        assert!(matches!(
+            &entry,
+            HistoryEntry::ReviewFailed {
+                kind: Some(FailureKind::EngineTimeout),
+                reason: Some(reason),
+                ..
+            } if reason == "agent timed out after 600s: claude"
+        ));
+        let line = serde_json::to_string(&entry).unwrap();
+        assert!(line.contains(r#""event":"review_failed""#), "{line}");
+        assert!(line.contains(r#""kind":"engine_timeout""#), "{line}");
+        assert!(
+            line.contains(r#""reason":"agent timed out after 600s: claude""#),
+            "{line}"
+        );
+        assert_eq!(serde_json::from_str::<HistoryEntry>(&line).unwrap(), entry);
+
+        let newer = r#"{"event":"review_failed","ts":"2026-09-01T10:00:00Z","repo":"org/one","number":1,"title":"t","author":"a","kind":"from_the_future","reason":"why"}"#;
+        assert!(matches!(
+            serde_json::from_str::<HistoryEntry>(newer).unwrap(),
+            HistoryEntry::ReviewFailed {
+                kind: Some(FailureKind::Unknown),
+                reason: Some(_),
+                ..
+            }
+        ));
+    }
+
     /// Design D11/D12: `usage` / `summary_usage` round-trip with only the
     /// reported fields, an old line reads as unknown, and unknown is never
     /// serialized (no zeros).
@@ -1257,6 +1317,17 @@ mod tests {
             !line.contains("usage") && !line.contains("tokens"),
             "{line}"
         );
+        // The same old line has no failure reason either, and none is
+        // written for it.
+        assert!(matches!(
+            entry,
+            HistoryEntry::ReviewFailed {
+                kind: None,
+                reason: None,
+                ..
+            }
+        ));
+        assert!(!line.contains("kind") && !line.contains("reason"), "{line}");
 
         let mut entry = HistoryEntry::from_effect(
             &HistoryEvent::ReviewCompleted {

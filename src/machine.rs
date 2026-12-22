@@ -10,13 +10,13 @@ use glob::Pattern;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Cooldown, SkipConfig};
+use crate::failure::FailureKind;
 use crate::github::PrSummary;
 use crate::notify::NotifyEvent;
-use crate::state::{PrRecord, PrState, SkipReason, Verdict};
+use crate::state::{PrRecord, PrState, ReviewFailure, SkipReason, Verdict};
 
 /// What the machine knows about a PR at poll time. `repo` is `org/repo`;
-/// `labels` comes from `gh` when available (the list call does not fetch
-/// labels, so it is usually empty — the skip machinery still exercises it).
+/// `labels` holds the label names `gh` reported (the `skip.labels` rule).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrSnapshot {
     pub repo: String,
@@ -41,7 +41,7 @@ impl PrSnapshot {
             head_branch: s.head_branch.clone(),
             head_sha: s.head_sha.clone(),
             is_draft: s.is_draft,
-            labels: Vec::new(),
+            labels: s.labels.clone(),
             created_at: s.created_at,
         }
     }
@@ -77,7 +77,12 @@ pub enum HistoryEvent {
         blocking_count: u32,
         nit_count: u32,
     },
-    ReviewFailed,
+    /// A review failed: its kind and the sanitised reason, as recorded in
+    /// `PrRecord.last_failure`.
+    ReviewFailed {
+        kind: FailureKind,
+        reason: String,
+    },
     /// Review skipped before the agent ran (e.g. A14 diff-size cap).
     ReviewSkipped {
         reason: String,
@@ -120,16 +125,25 @@ pub enum Event {
         /// The head SHA the review actually analyzed.
         reviewed_sha: String,
     },
-    ReviewFailed,
+    /// A review run failed. The caller passes the failure's kind, its
+    /// message already sanitised (`failure::sanitize_failure`: the machine
+    /// stores it as given), and the engine the run used; the machine stamps
+    /// the time and keeps it as `PrRecord.last_failure`.
+    ReviewFailed {
+        kind: FailureKind,
+        message: String,
+        engine: Option<String>,
+    },
     Snooze {
         until: Option<DateTime<Utc>>,
         until_push: bool,
     },
     SnoozeExpired,
     /// User-initiated un-snooze (D1). The restore is exactly snooze expiry's
-    /// (A6 `previous_state`, terminal-filtered, default pending); it stays a
-    /// distinct event so history/telemetry can tell the two apart, and emits
-    /// no effects — the user did it themselves.
+    /// (A6 `previous_state`, terminal-filtered, default pending; a reviewed
+    /// PR whose head moved while it slept goes to re-review pending); it
+    /// stays a distinct event so history/telemetry can tell the two apart.
+    /// A plain restore emits no effects — the user did it themselves.
     Unsnooze,
     Ignore,
     Unignore,
@@ -197,10 +211,14 @@ pub fn apply(current: Option<&PrRecord>, event: Event, ctx: &MachineCtx) -> Tran
             reviewed_sha,
             ctx.now,
         ),
-        Event::ReviewFailed => review_failed(current, ctx.now),
+        Event::ReviewFailed {
+            kind,
+            message,
+            engine,
+        } => review_failed(current, kind, message, engine, ctx.now),
         Event::Snooze { until, until_push } => snooze(current, until, until_push, ctx.now),
-        Event::SnoozeExpired => snooze_expired(current, ctx.now),
-        Event::Unsnooze => unsnooze(current, ctx.now),
+        Event::SnoozeExpired => snooze_expired(current, ctx),
+        Event::Unsnooze => unsnooze(current, ctx),
         Event::Ignore => ignore(current, ctx.now),
         Event::Unignore => unignore(current, ctx.now),
         Event::Approve => human_verdict(current, PrState::ReviewedApproved, ctx.now),
@@ -320,29 +338,13 @@ fn poll_sha_changed(current: Option<&PrRecord>, snap: &PrSnapshot, ctx: &Machine
         PrState::ReviewedApproved | PrState::ReviewedChangesRequested => {
             // reviewed_* + new commits → re-review pending with the cooldown
             // anchored to commit-detection time (A5).
-            enter_pending(&mut rec, ctx.now, ctx.now);
-            retain_or_clear_session(&mut rec, ctx);
-            Transition::changed(
-                rec,
-                vec![
-                    Effect::HistoryAppend(HistoryEvent::NewCommits),
-                    Effect::Notify(NotifyEvent::NewCommits),
-                ],
-            )
+            rereview_after_push(rec, ctx)
         }
         PrState::Skipped => {
             if rec.skip_reason == Some(SkipReason::Snoozed) && rec.snooze_until_push {
                 // A9: "until next push" snooze wakes immediately and is
                 // treated as re-review pending.
-                enter_pending(&mut rec, ctx.now, ctx.now);
-                retain_or_clear_session(&mut rec, ctx);
-                Transition::changed(
-                    rec,
-                    vec![
-                        Effect::HistoryAppend(HistoryEvent::NewCommits),
-                        Effect::Notify(NotifyEvent::NewCommits),
-                    ],
-                )
+                rereview_after_push(rec, ctx)
             } else {
                 // Timed snooze keeps sleeping; draft/config/ignored stays put.
                 Transition::changed(rec, Vec::new())
@@ -350,6 +352,37 @@ fn poll_sha_changed(current: Option<&PrRecord>, snap: &PrSnapshot, ctx: &Machine
         }
         // A vanished PR should never appear in the open list; ignore.
         PrState::Merged | PrState::Closed => Transition::unchanged(),
+    }
+}
+
+/// New commits on a PR that has been reviewed (or an until-push snooze
+/// waking): re-review pending with the cooldown anchored to now (A5), the
+/// session kept or dropped per design D3, and the new-commits effects.
+fn rereview_after_push(mut rec: PrRecord, ctx: &MachineCtx) -> Transition {
+    enter_pending(&mut rec, ctx.now, ctx.now);
+    retain_or_clear_session(&mut rec, ctx);
+    Transition::changed(
+        rec,
+        vec![
+            Effect::HistoryAppend(HistoryEvent::NewCommits),
+            Effect::Notify(NotifyEvent::NewCommits),
+        ],
+    )
+}
+
+/// A transition that keeps the record's state, except that a reviewed PR
+/// whose head moved in the same poll starts its re-review: a push that
+/// arrives together with a draft flip is reported as the flip only, and
+/// must not be lost.
+fn keep_state_unless_pushed(rec: PrRecord, head_moved: bool, ctx: &MachineCtx) -> Transition {
+    let reviewed = matches!(
+        rec.state,
+        PrState::ReviewedApproved | PrState::ReviewedChangesRequested
+    );
+    if head_moved && reviewed {
+        rereview_after_push(rec, ctx)
+    } else {
+        Transition::changed(rec, Vec::new())
     }
 }
 
@@ -429,6 +462,7 @@ fn poll_reopened(current: Option<&PrRecord>, snap: &PrSnapshot, ctx: &MachineCtx
             rec.nit_count = 0;
             rec.review_session = None;
             rec.review_attempts = 0;
+            rec.last_failure = None;
             rec.diff_too_large = false;
             rec.skip_detail = None;
             match skip_decision(snap, ctx.skip) {
@@ -474,6 +508,9 @@ fn poll_draft_flipped(
     };
     let became_draft = snap.is_draft && !rec.is_draft;
     let became_ready = !snap.is_draft && rec.is_draft;
+    // The poll reports a flip and a push in the same interval as the flip
+    // alone, so the push is noticed here.
+    let head_moved = rec.head_sha != snap.head_sha;
     let mut rec = rec.clone();
     refresh_from_snapshot(&mut rec, snap, ctx.now);
 
@@ -506,8 +543,10 @@ fn poll_draft_flipped(
                     rec.snooze_until = None;
                     rec.snooze_until_push = false;
                     rec.previous_state = None;
+                    Transition::changed(rec, Vec::new())
+                } else {
+                    keep_state_unless_pushed(rec, head_moved, ctx)
                 }
-                Transition::changed(rec, Vec::new())
             }
             PrState::Merged | PrState::Closed => Transition::unchanged(),
         }
@@ -529,11 +568,11 @@ fn poll_draft_flipped(
                     }
                 }
             }
-            _ => Transition::changed(rec, Vec::new()),
+            _ => keep_state_unless_pushed(rec, head_moved, ctx),
         }
     } else {
         // No actual flip (defensive resync).
-        Transition::changed(rec, Vec::new())
+        keep_state_unless_pushed(rec, head_moved, ctx)
     }
 }
 
@@ -589,8 +628,10 @@ fn review_done(
     rec.blocking_count = blocking_count;
     rec.nit_count = nit_count;
     rec.review_session = None;
-    // A completed review ends the run of consecutive failures.
+    // A completed review ends the run of consecutive failures, and the
+    // last failure is no longer the latest news about this PR.
     rec.review_attempts = 0;
+    rec.last_failure = None;
     // A fresh agent verdict supersedes any earlier human approval: the PR
     // is back to "awaiting the human" if the agent approved again.
     rec.human_approved_at = None;
@@ -626,7 +667,13 @@ fn review_done(
     Transition::changed(rec, effects)
 }
 
-fn review_failed(current: Option<&PrRecord>, now: DateTime<Utc>) -> Transition {
+fn review_failed(
+    current: Option<&PrRecord>,
+    kind: FailureKind,
+    message: String,
+    engine: Option<String>,
+    now: DateTime<Utc>,
+) -> Transition {
     let Some(rec) = current else {
         return Transition::unchanged();
     };
@@ -641,12 +688,23 @@ fn review_failed(current: Option<&PrRecord>, now: DateTime<Utc>) -> Transition {
     rec.review_anchor_at = Some(now);
     rec.review_session = None;
     rec.review_attempts += 1;
+    // Why it failed stays on the record until a review completes, so every
+    // surface can say it (status, menu, window), not only the log.
+    rec.last_failure = Some(ReviewFailure {
+        at: now,
+        kind,
+        message: message.clone(),
+        engine,
+    });
     rec.updated_at = now;
     Transition::changed(
         rec,
         vec![
             Effect::Notify(NotifyEvent::Failure),
-            Effect::HistoryAppend(HistoryEvent::ReviewFailed),
+            Effect::HistoryAppend(HistoryEvent::ReviewFailed {
+                kind,
+                reason: message,
+            }),
         ],
     )
 }
@@ -690,7 +748,8 @@ fn snooze(
     Transition::changed(rec, Vec::new())
 }
 
-fn snooze_expired(current: Option<&PrRecord>, now: DateTime<Utc>) -> Transition {
+fn snooze_expired(current: Option<&PrRecord>, ctx: &MachineCtx) -> Transition {
+    let now = ctx.now;
     let Some(rec) = current else {
         return Transition::unchanged();
     };
@@ -709,15 +768,31 @@ fn snooze_expired(current: Option<&PrRecord>, now: DateTime<Utc>) -> Transition 
     rec.snooze_until_push = false;
     rec.previous_state = None;
     rec.updated_at = now;
+    // A timed snooze sleeps through pushes (the poll only refreshes
+    // `head_sha`), so a PR restored to a reviewed state may carry commits
+    // its review never saw. Those start the re-review now, exactly as the
+    // push would have without the snooze.
+    let reviewed = matches!(
+        rec.state,
+        PrState::ReviewedApproved | PrState::ReviewedChangesRequested
+    );
+    let head_moved = rec
+        .last_reviewed_sha
+        .as_deref()
+        .is_some_and(|sha| sha != rec.head_sha);
+    if reviewed && head_moved {
+        return rereview_after_push(rec, ctx);
+    }
     Transition::changed(rec, Vec::new())
 }
 
 /// D1: user-initiated un-snooze. The restore is exactly `snooze_expired`'s
 /// (A6 `previous_state` filtered against terminal states, default pending,
-/// snooze fields cleared); delegating keeps the two transitions identical by
-/// construction. No effects — the user did it themselves.
-fn unsnooze(current: Option<&PrRecord>, now: DateTime<Utc>) -> Transition {
-    snooze_expired(current, now)
+/// snooze fields cleared, re-review pending when the head moved meanwhile);
+/// delegating keeps the two transitions identical by construction. A plain
+/// restore has no effects — the user did it themselves.
+fn unsnooze(current: Option<&PrRecord>, ctx: &MachineCtx) -> Transition {
+    snooze_expired(current, ctx)
 }
 
 fn ignore(current: Option<&PrRecord>, now: DateTime<Utc>) -> Transition {
@@ -850,6 +925,7 @@ fn record_from_snapshot(snap: &PrSnapshot, state: PrState, now: DateTime<Utc>) -
         review_session_info: None,
         last_manifest: None,
         review_attempts: 0,
+        last_failure: None,
         diff_too_large: false,
         skip_detail: None,
         human_approved_at: None,
@@ -961,6 +1037,15 @@ mod tests {
             now: t(now),
             skip,
             resume_sessions: false,
+        }
+    }
+
+    /// A failed run as the pipeline reports it.
+    fn failed_event() -> Event {
+        Event::ReviewFailed {
+            kind: FailureKind::EngineTimeout,
+            message: "agent timed out after 600s: claude".into(),
+            engine: Some("claude".into()),
         }
     }
 
@@ -1513,6 +1598,12 @@ mod tests {
         rec.blocking_count = 3;
         rec.last_reviewed_sha = Some("aaaa".into());
         rec.review_attempts = 2;
+        rec.last_failure = Some(ReviewFailure {
+            at: t(T0),
+            kind: FailureKind::EngineFailed,
+            message: "boom".into(),
+            engine: None,
+        });
         let tr = poll(
             Event::PollReopened {
                 snapshot: snap("bbbb"),
@@ -1527,6 +1618,7 @@ mod tests {
         assert_eq!(out.last_reviewed_sha, None);
         assert_eq!(out.blocking_count, 0);
         assert_eq!(out.review_attempts, 0);
+        assert_eq!(out.last_failure, None);
         assert_eq!(notifications(&tr), vec![NotifyEvent::NewPr]);
     }
 
@@ -1691,6 +1783,124 @@ mod tests {
             T0_30M,
         );
         assert_eq!(record_of(&tr).skip_reason, Some(SkipReason::Ignored));
+    }
+
+    /// A push that lands in the same poll as a draft flip is reported as the
+    /// flip only; a reviewed PR that keeps its state still gets its
+    /// re-review.
+    #[test]
+    fn draft_flip_with_a_push_on_a_reviewed_pr_starts_the_rereview() {
+        let no_draft_skip = SkipConfig {
+            drafts: false,
+            ..SkipConfig::default()
+        };
+        let mut reviewed = record_in(PrState::ReviewedApproved, None);
+        reviewed.last_verdict = Some(Verdict::Approved);
+        reviewed.last_reviewed_sha = Some("aaaa".into());
+
+        // ready → draft with drafts reviewed: state kept, so the push counts.
+        let to_draft = |sha: &str| Event::PollDraftFlipped {
+            snapshot: PrSnapshot {
+                is_draft: true,
+                ..snap(sha)
+            },
+        };
+        let tr = apply(
+            Some(&reviewed),
+            to_draft("bbbb"),
+            &ctx_at(T0_30M, &no_draft_skip),
+        );
+        let out = record_of(&tr);
+        assert_eq!(out.state, PrState::Pending);
+        assert!(out.is_draft);
+        assert_eq!(out.head_sha, "bbbb");
+        assert_eq!(out.review_anchor_at, Some(t(T0_30M)));
+        assert_eq!(notifications(&tr), vec![NotifyEvent::NewCommits]);
+        assert_eq!(history(&tr), vec![HistoryEvent::NewCommits]);
+        // The same flip without a push changes nothing but the flag.
+        let tr = apply(
+            Some(&reviewed),
+            to_draft("aaaa"),
+            &ctx_at(T0_30M, &no_draft_skip),
+        );
+        assert_eq!(state_of(&tr), PrState::ReviewedApproved);
+        assert!(tr.effects.is_empty());
+        // With drafts skipped the draft skip wins, push or not.
+        let tr = poll(to_draft("bbbb"), &reviewed, T0_30M);
+        assert_eq!(state_of(&tr), PrState::Skipped);
+        assert_eq!(record_of(&tr).skip_reason, Some(SkipReason::Draft));
+
+        // draft → ready with a push, on a PR reviewed while it was a draft.
+        let mut reviewed_draft = reviewed.clone();
+        reviewed_draft.is_draft = true;
+        let tr = poll(
+            Event::PollDraftFlipped {
+                snapshot: snap("bbbb"),
+            },
+            &reviewed_draft,
+            T0_30M,
+        );
+        let out = record_of(&tr);
+        assert_eq!(out.state, PrState::Pending);
+        assert!(!out.is_draft);
+        assert_eq!(notifications(&tr), vec![NotifyEvent::NewCommits]);
+        let tr = poll(
+            Event::PollDraftFlipped {
+                snapshot: snap("aaaa"),
+            },
+            &reviewed_draft,
+            T0_30M,
+        );
+        assert_eq!(state_of(&tr), PrState::ReviewedApproved);
+        assert!(tr.effects.is_empty());
+
+        // Snoozed and ignored records still only take the new flag.
+        let mut snoozed = record_in(PrState::Skipped, Some(SkipReason::Snoozed));
+        snoozed.previous_state = Some(PrState::ReviewedApproved);
+        snoozed.snooze_until = Some(t(T0_61M));
+        let tr = poll(to_draft("bbbb"), &snoozed, T0_30M);
+        assert_eq!(record_of(&tr).skip_reason, Some(SkipReason::Snoozed));
+        assert!(tr.effects.is_empty());
+    }
+
+    /// `PrSnapshot::from_summary` carries the PR's labels, so a labelled PR
+    /// from the poll is skipped by `skip.labels` with the rule on record.
+    #[test]
+    fn a_labelled_pr_from_the_poll_is_skipped_by_the_label_rule() {
+        let summary = PrSummary {
+            number: 1,
+            title: "Add feature".into(),
+            author: "alice".into(),
+            head_branch: "feat/x".into(),
+            head_sha: "aaaa".into(),
+            is_draft: false,
+            created_at: t(T0),
+            url: "https://github.com/org/repo/pull/1".into(),
+            labels: vec!["Do-Not-Review".into()],
+        };
+        let snapshot = PrSnapshot::from_summary("org/repo", &summary);
+        assert_eq!(snapshot.labels, summary.labels);
+        let skip = SkipConfig {
+            labels: vec!["do-not-review".into()],
+            ..SkipConfig::default()
+        };
+        let tr = apply(None, Event::PollNewPr { snapshot }, &ctx_at(T0, &skip));
+        let rec = record_of(&tr);
+        assert_eq!(rec.state, PrState::Skipped);
+        assert_eq!(rec.skip_reason, Some(SkipReason::Config));
+        assert_eq!(
+            rec.skip_detail.as_deref(),
+            Some("label Do-Not-Review excluded")
+        );
+
+        // An older payload without `labels` still decodes, as no labels.
+        let old: PrSummary = serde_json::from_value(serde_json::json!({
+            "number": 1, "title": "t", "author": "a", "head_branch": "b",
+            "head_sha": "c", "is_draft": false,
+            "created_at": "2026-09-01T10:00:00Z", "url": "u"
+        }))
+        .unwrap();
+        assert!(old.labels.is_empty());
     }
 
     #[test]
@@ -1892,7 +2102,7 @@ mod tests {
         let mut rec = record_in(PrState::InReview, None);
         rec.review_attempts = 0;
         rec.review_session = Some("session-1".into());
-        let tr = poll(Event::ReviewFailed, &rec, T0_61M);
+        let tr = poll(failed_event(), &rec, T0_61M);
         let out = record_of(&tr);
         assert_eq!(out.state, PrState::Pending);
         assert_eq!(out.review_anchor_at, Some(t(T0_61M))); // no hot-loop retries
@@ -1900,14 +2110,74 @@ mod tests {
         assert_eq!(out.review_session, None);
         assert_eq!(out.last_verdict, None);
         assert_eq!(notifications(&tr), vec![NotifyEvent::Failure]);
-        assert_eq!(history(&tr), vec![HistoryEvent::ReviewFailed]);
+        assert_eq!(
+            history(&tr),
+            vec![HistoryEvent::ReviewFailed {
+                kind: FailureKind::EngineTimeout,
+                reason: "agent timed out after 600s: claude".into(),
+            }]
+        );
+        // Why it failed stays on the record, stamped with the machine's now.
+        assert_eq!(
+            out.last_failure,
+            Some(ReviewFailure {
+                at: t(T0_61M),
+                kind: FailureKind::EngineTimeout,
+                message: "agent timed out after 600s: claude".into(),
+                engine: Some("claude".into()),
+            })
+        );
+    }
+
+    /// The record keeps the latest failure only, and it survives what does
+    /// not end the failed state: an unchanged poll and new commits.
+    #[test]
+    fn the_latest_failure_replaces_the_previous_one_and_survives_polls() {
+        let skip = SkipConfig::default();
+        let rec = record_in(PrState::InReview, None);
+        let first = record_of(&poll(failed_event(), &rec, T0_30M));
+        let mut again = first.clone();
+        again.state = PrState::InReview;
+        let tr = poll(
+            Event::ReviewFailed {
+                kind: FailureKind::GithubPost,
+                message: "posting review failed: HTTP 403".into(),
+                engine: None,
+            },
+            &again,
+            T0_61M,
+        );
+        let second = record_of(&tr);
+        assert_eq!(second.review_attempts, 2);
+        assert_eq!(
+            second.last_failure,
+            Some(ReviewFailure {
+                at: t(T0_61M),
+                kind: FailureKind::GithubPost,
+                message: "posting review failed: HTTP 403".into(),
+                engine: None,
+            })
+        );
+
+        for event in [
+            Event::PollUnchanged {
+                snapshot: snap("aaaa"),
+            },
+            Event::PollShaChanged {
+                snapshot: snap("bbbb"),
+            },
+        ] {
+            let tr = apply(Some(&second), event.clone(), &ctx_at(T0_61M, &skip));
+            let after = tr.record.unwrap_or_else(|| second.clone());
+            assert_eq!(after.last_failure, second.last_failure, "{event:?}");
+        }
     }
 
     #[test]
     fn review_failed_attempts_accumulate() {
         let mut rec = record_in(PrState::InReview, None);
         rec.review_attempts = 2;
-        let tr = poll(Event::ReviewFailed, &rec, T0_61M);
+        let tr = poll(failed_event(), &rec, T0_61M);
         assert_eq!(record_of(&tr).review_attempts, 3);
     }
 
@@ -1923,6 +2193,12 @@ mod tests {
         ] {
             let mut rec = record_in(PrState::InReview, None);
             rec.review_attempts = 2;
+            rec.last_failure = Some(ReviewFailure {
+                at: t(T0),
+                kind: FailureKind::EngineFailed,
+                message: "boom".into(),
+                engine: None,
+            });
             let tr = poll(
                 Event::ReviewDone {
                     verdict,
@@ -1939,13 +2215,18 @@ mod tests {
                 0,
                 "{verdict:?} at {reviewed_sha}"
             );
+            assert_eq!(
+                record_of(&tr).last_failure,
+                None,
+                "{verdict:?} at {reviewed_sha}"
+            );
         }
     }
 
     #[test]
     fn review_failed_outside_in_review_is_noop() {
         let rec = tracked();
-        let tr = poll(Event::ReviewFailed, &rec, T0_61M);
+        let tr = poll(failed_event(), &rec, T0_61M);
         assert_eq!(tr.record, None);
     }
 
@@ -2112,6 +2393,76 @@ mod tests {
         let pending = tracked();
         let tr = poll(Event::SnoozeExpired, &pending, T0_30M);
         assert_eq!(tr.record, None);
+    }
+
+    /// Commits pushed during a timed snooze are reviewed once it ends: the
+    /// snooze slept through the push, so the restore starts the re-review.
+    #[test]
+    fn snooze_expired_after_a_push_starts_the_rereview() {
+        let mut rec = record_in(PrState::ReviewedApproved, None);
+        rec.last_verdict = Some(Verdict::Approved);
+        rec.last_reviewed_sha = Some("aaaa".into());
+        rec.review_session = Some("sess-1".into());
+        let rec = record_of(&poll(
+            Event::Snooze {
+                until: Some(t(T0_30M)),
+                until_push: false,
+            },
+            &rec,
+            T0,
+        ));
+        // The push arrives while it sleeps: head moves, the snooze holds.
+        let pushed = poll(
+            Event::PollShaChanged {
+                snapshot: snap("bbbb"),
+            },
+            &rec,
+            T0,
+        );
+        let rec = record_of(&pushed);
+        assert_eq!(rec.state, PrState::Skipped);
+        assert!(pushed.effects.is_empty());
+
+        for event in [Event::SnoozeExpired, Event::Unsnooze] {
+            let tr = poll(event.clone(), &rec, T0_61M);
+            let out = record_of(&tr);
+            assert_eq!(out.state, PrState::Pending, "{event:?}");
+            assert!(out.is_rereview_pending(), "{event:?}");
+            assert_eq!(out.review_anchor_at, Some(t(T0_61M)), "{event:?}");
+            assert_eq!(out.skip_reason, None, "{event:?}");
+            assert_eq!(out.snooze_until, None, "{event:?}");
+            assert_eq!(out.previous_state, None, "{event:?}");
+            assert_eq!(out.review_session, None, "{event:?}"); // engine cannot resume
+            assert_eq!(notifications(&tr), vec![NotifyEvent::NewCommits]);
+            assert_eq!(history(&tr), vec![HistoryEvent::NewCommits]);
+        }
+
+        // A resume-capable engine keeps the session for the re-review.
+        let skip = SkipConfig::default();
+        let resuming = MachineCtx {
+            resume_sessions: true,
+            ..ctx_at(T0_61M, &skip)
+        };
+        let kept = record_of(&apply(Some(&rec), Event::SnoozeExpired, &resuming));
+        assert_eq!(kept.state, PrState::Pending);
+        assert_eq!(kept.review_session.as_deref(), Some("sess-1"));
+    }
+
+    /// Without a push the reviewed state comes back untouched, with no
+    /// effects, whether or not the reviewed commit is on record.
+    #[test]
+    fn snooze_expired_without_a_push_restores_reviewed_quietly() {
+        for reviewed_sha in [Some("aaaa".to_string()), None] {
+            let mut rec = record_in(PrState::Skipped, Some(SkipReason::Snoozed));
+            rec.previous_state = Some(PrState::ReviewedChangesRequested);
+            rec.last_verdict = Some(Verdict::ChangesRequested);
+            rec.last_reviewed_sha = reviewed_sha;
+            for event in [Event::SnoozeExpired, Event::Unsnooze] {
+                let tr = poll(event, &rec, T0_30M);
+                assert_eq!(state_of(&tr), PrState::ReviewedChangesRequested);
+                assert!(tr.effects.is_empty());
+            }
+        }
     }
 
     // ------------------------------------------------------ Unsnooze
@@ -2637,7 +2988,7 @@ mod tests {
                 summary: None,
                 reviewed_sha: "aaaa".into(),
             },
-            Event::ReviewFailed,
+            failed_event(),
             Event::Snooze {
                 until: Some(t(T0_61M)),
                 until_push: false,
@@ -2691,7 +3042,7 @@ mod tests {
                     summary: None,
                     reviewed_sha: "aaaa".into(),
                 },
-                Event::ReviewFailed,
+                failed_event(),
                 Event::Snooze {
                     until: Some(t(T0_61M)),
                     until_push: true,

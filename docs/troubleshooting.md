@@ -23,20 +23,66 @@ Check these in order; `prx status` shows the state of each PR and, for a skipped
 
 | Cause | What to look for |
 |-------|------------------|
-| Cooldown | A new PR waits `cooldown.before_first_review_minutes` (default 60) after its creation, and `between_re_reviews_minutes` (default 30) after new commits. `prx review org/repo#N` bypasses it. |
+| Cooldown | A new PR waits `cooldown.before_first_review_minutes` (default 60) after its creation, and `between_re_reviews_minutes` (default 30) after new commits. After a failed review the wait counts from the moment the run ended. `prx review org/repo#N` bypasses it. |
 | Skip rules | Drafts, and PRs matching `skip.authors`, `skip.labels` (default `wip`, `do-not-review`), or `skip.branches`, are tracked as `skipped`. |
 | Schedule | With a `schedule` set, a repo waits for its next cron tick. *Check GitHub now* / `prx review-now` only polls early. See [Review schedule](guides/schedule.md). |
 | Pause | `prx status` shows the pause; `prx resume` lifts it. See [Pausing](guides/pausing.md). |
 | Mode `off` | No polling and no reviews for that repo; an explicit `prx review` is refused. See [Review modes](guides/review-modes.md). |
-| Diff too large | Diffs over `diff_max_files` (50) or `diff_max_lines` (4000) are skipped, with the size against the limit, and re-checked on later polls. To review one anyway, `prx review org/repo#N` and confirm (or `--yes`). |
-| Snoozed or ignored | `prx unignore`, or *Unsnooze* in the app. |
+| Diff too large | Diffs over `diff_max_files` (50) or `diff_max_lines` (4000) are skipped, with the size against the limit, and re-checked on later polls. prx tells you once per size, not on every poll. To review one anyway, `prx review org/repo#N` and confirm (or `--yes`). |
+| Snoozed or ignored | `prx unignore`, or *Unsnooze* in the app. A timed snooze sleeps through pushes; when it ends, a reviewed PR that was pushed to meanwhile is queued for re-review. |
+
+## A PR was reviewed although a skip rule matches
+
+- **The label, author, or branch rule was not checked again.** Skip rules are checked when prx
+  first sees a PR, when a closed PR is reopened, and when a draft becomes ready for review. A `wip`
+  label added to a PR that prx already tracks does not skip it, and neither does a rule added to
+  the config later. Use `prx snooze org/repo#N --until-push` or `prx ignore org/repo#N` for that
+  PR.
+- **The PR had the label from the start and was reviewed anyway.** Versions up to and including
+  0.1.1 did not read labels from GitHub, so `skip.labels` never matched; later versions do. A PR
+  that is already tracked keeps its state after an update, so snooze or ignore it.
+- **A confirmed manual review.** `prx review org/repo#N` (and the app's review actions) can review
+  a skipped PR after asking; the PR stays skipped afterwards.
+
+## A large PR is announced or reviewed again and again
+
+A PR over `diff_max_files` or `diff_max_lines` is checked on every poll, because its diff may
+shrink. prx notifies and writes a history line the first time, and again only when the size
+changes; versions up to and including 0.1.1 did both on every poll. For a PR with more than 100
+changed files or 100 commits, those versions also counted only the first 100 files and took the
+100th commit for the newest one, so the PR could pass the file cap, and its review could be
+attached to an old commit and then repeated.
+
+## Commands time out while a review is running
+
+Known issue. While a review is running, the daemon cannot change PR state: `prx pause`,
+`prx resume`, `prx snooze`, `prx ignore`, `prx unignore`, `prx approve`, and the same actions in
+PRX.app wait for the review to finish, and give up after 30 seconds with a timeout. Polling waits
+too. Nothing is lost or half-applied: run the command again when the review has finished
+(`prx status` no longer shows the PR as *in review*). For the same reason
+`max_concurrent_reviews` above 1 has no effect yet; reviews run one at a time.
 
 ## A review failed
 
 A manifest that fails validation, an agent crash, or a timeout (`agent_timeout_seconds`, default
 600) is retried once. If the retry fails too, the PR returns to reviewable, an `on_failure`
-notification fires, and history records the failure. Look at `prx daemon logs`, then run
-`prx review org/repo#N --dry-run` to reproduce it without posting.
+notification fires, and history records the failure. A PR that could not be read from GitHub
+before the engine ran, or a review that could not be posted, is recorded the same way.
+
+prx keeps the reason until a review of that PR completes, so you do not need the log to find it:
+
+- `prx status` prints it under the PR's row: `last review failed (engine timed out, 2 failures in
+  a row, engine claude): agent timed out after 600s: claude -p`.
+- `prx history` appends it to the entry: `review failed (agent timed out after 600s: claude -p)`.
+- The failure notification carries it, and in PRX.app a click on it opens the PR's page.
+- In PRX.app the PR is marked *Failed* and counts as needing attention. Its submenu has a *Last
+  review failed: …* line, and its page in the window shows the reason with *Retry review*. The
+  Dashboard, the Pull requests table, and History show it too.
+
+The reason is one line of at most 300 characters; anything that looks like a token or key in it
+is replaced with `[redacted]`. For more, look at `prx daemon logs`, then run
+`prx review org/repo#N --dry-run` to reproduce the failure without posting. After a failure prx
+tries again by itself once the cooldown has passed.
 
 - **"posting review failed"**: the repo uses `identity.credential` and the named environment
   variable is not set in the daemon's environment.

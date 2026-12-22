@@ -5,7 +5,11 @@ What a posting review writes is shaped by three layers, each settable at default
 - **Whether anything is written** — `review_mode: monitor` is the zero-write switch (see
   [Review mode](review-modes.md)); there is no separate comment on/off key.
 - **`comments.inline`** (default `true`) — `false` keeps every finding in the review body and posts
-  no inline PR comments. Findings without both `file` and `line` are always body-only.
+  no inline PR comments. Findings without both `file` and `line` are always body-only. prx posts
+  the review body first and the inline comments after it. If the body cannot be posted, the review
+  counts as failed and no inline comment is written, so the retry does not leave duplicates. An
+  inline comment that fails on its own (a line outside the diff, say) is logged and the review
+  still completes.
 - **`comments.template`** — the review body. Unset renders the built-in body: the effective
   `review_heading` line, the summary, the blocking and nit sections, and the attribution footer —
   byte-for-byte what prx posted before templates existed, including any `review_heading` /

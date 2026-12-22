@@ -16,7 +16,11 @@
   <aside id="sidebar">
     <p class="brand"><span class="brand-mark" id="brand-mark"></span>PRX</p>
     <nav id="nav" aria-label="Pages"></nav>
-    <p id="daemon" class="daemon" role="status"></p>
+    <div class="daemon-row">
+      <p id="daemon" class="daemon" role="status"></p>
+      <button type="button" id="refresh" class="icon-button" aria-label="Refresh" title="Refresh (⌘R)"></button>
+    </div>
+    <p id="refresh-status" class="refresh-status" role="status" aria-live="polite" hidden></p>
   </aside>
   <div id="main">
     <main id="page" tabindex="-1"></main>

@@ -160,6 +160,11 @@ fn agent_exiting_nonzero_retries_once_and_fails_cleanly() {
     assert_eq!(rec.state, prx::state::PrState::Pending);
     assert_eq!(rec.review_attempts, 1);
     assert_eq!(rec.last_verdict, None);
+    // The record says why the review failed.
+    assert_eq!(
+        rec.last_failure.as_ref().map(|f| f.kind),
+        Some(prx::failure::FailureKind::EngineFailed)
+    );
 
     // History recorded the failure.
     let history = env.history();
@@ -177,6 +182,9 @@ fn agent_exiting_nonzero_retries_once_and_fails_cleanly() {
     assert!(out.status.success(), "{}", stderr_of(&out));
     let rec = &env.state().prs["org/one#1"];
     assert_eq!(rec.state, prx::state::PrState::ReviewedApproved);
+    // A completed review clears the recorded failure.
+    assert_eq!(rec.last_failure, None);
+    assert_eq!(rec.review_attempts, 0);
 }
 
 // ------------------------------------------------- corrupt data files

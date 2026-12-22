@@ -55,7 +55,10 @@ daemon notification at the same moment, deduplicated the same way, so if you sti
 master switch: while it is `false` neither side raises anything.
 
 Run as PRX.app, the shell posts its banners through the macOS notification center, so they come
-from **PRX** (with its icon) and clicking one opens the PR in the repo's browser. macOS asks once
+from **PRX** (with its icon) and clicking one opens the PR in the repo's browser. A *Review
+failed: …* banner says why the review failed, and a click on it opens the PR's page in the PRX
+window instead, where the full reason and *Retry review* are; so does the banner the app raises
+when a review, approval, or block you started from the menu fails. macOS asks once
 whether PRX may send notifications; you can change the answer later in System Settings →
 Notifications → PRX, and it applies to the next banner. If you choose *Don't Allow*, PRX shows no
 banners at all (the daemon stays quiet too while the app runs), but the menu and window still show

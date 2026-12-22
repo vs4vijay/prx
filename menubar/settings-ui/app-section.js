@@ -28,6 +28,7 @@
     const install = UI.button("Install command-line tool…", null);
     const cliNote = UI.el("p", { class: "help", role: "status" });
     const cliError = UI.el("p", { class: "field-error", role: "alert", hidden: true });
+    const sectionError = UI.el("p", { class: "banner error app-section-error", role: "alert", hidden: true });
     toggle.disabled = true;
     install.disabled = true;
 
@@ -50,8 +51,20 @@
       cliNote.replaceChildren.apply(cliNote, UI.rich(cliStatus(cli) + (info.warning ? " " + info.warning : "")));
     }
 
+    // The app did not answer `app.info`: one message for the section (both
+    // controls stay off, and neither row has anything to say).
+    function unavailable(error) {
+      sectionError.replaceChildren(UI.icon("alert"),
+        UI.el("span", { class: "banner-text", text: "Couldn't read these from the PRX app: " + ((error && error.message) || String(error)) }),
+        UI.button("Try again", refresh, "small"));
+      sectionError.hidden = false;
+      toggle.disabled = true;
+      install.disabled = true;
+    }
+
     function refresh() {
-      return bridge("app.info").then(render, function (error) { showError(loginError, error); });
+      sectionError.hidden = true;
+      return bridge("app.info").then(render, unavailable);
     }
 
     toggle.addEventListener("change", function () {
@@ -84,7 +97,13 @@
     rows[0].querySelector && rows[0].querySelector(".row-head").append(loginNote);
     rows[1].querySelector && rows[1].querySelector(".row-head").append(cliNote);
     refresh();
-    return UI.section("PRX app", rows, "Applies right away; no Save needed.");
+    // UI.section's shape, with the section's error above the rows.
+    return UI.el("section", {}, [
+      UI.el("h2", { text: "PRX app" }),
+      UI.el("p", { class: "section-note", text: "Applies right away; no Save needed." }),
+      sectionError,
+      UI.el("div", { class: "panel" }, rows),
+    ]);
   }
 
   window.prxAppSection = appSection;

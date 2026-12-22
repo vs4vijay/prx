@@ -51,12 +51,14 @@ from the CLI meanwhile is attached to. The app never starts a second daemon whil
 daemon's pid-file guard settles any race).
 
 The probe also reads `/status`. When the daemon reports `restart_recommended` (every repo's polls
-have failed with TLS, network, or timeout errors for 30 minutes), the app sends it SIGTERM and
-starts a fresh one, at most once every 30 minutes, then 1, 2, and 4 hours while the daemon never
+have failed with TLS, network, or timeout errors for 30 minutes), the app sends it SIGTERM (and
+SIGKILL if it is still running 10 seconds later, as `prx daemon stop` does) and starts a fresh
+one, at most once every 30 minutes, then 1, 2, and 4 hours while the daemon never
 syncs in between. This recovers a daemon orphaned by an earlier app in a stale macOS session,
 which no longer reaches GitHub. A daemon the app started (with `PRX_SUPERVISED=1`, while the app
 is its parent) or that launchd runs as `com.prx.daemon` exits with code 75 on its own instead;
-an unsupervised daemon keeps running and only reports. The *Sync failing … — Restart daemon*
+the app starts a fresh daemon at once and does not count that exit as one of the 5 failures. An
+unsupervised daemon keeps running and only reports. The *Sync failing … — Restart daemon*
 header line restarts the daemon on demand.
 
 ## Single instance

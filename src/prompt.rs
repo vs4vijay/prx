@@ -358,6 +358,7 @@ mod tests {
             review_session_info: None,
             last_manifest: None,
             review_attempts: 0,
+            last_failure: None,
             diff_too_large: false,
             skip_detail: None,
             human_approved_at: None,

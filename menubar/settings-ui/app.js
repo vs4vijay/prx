@@ -12,6 +12,15 @@
 // set`, a hand edit) the host calls prxApp.configChanged(revision): a clean
 // form re-loads, an edited one says the file changed, and the current
 // Overview page refreshes.
+// Freshness: the host calls prxApp.refresh() after a daemon poll whose
+// result differs from the one before (a PR, the newest history entry, the
+// pause, or the review counts changed, or the daemon went away or came
+// back), not after every poll; the page's own timer covers the rest. The
+// current Overview page refreshes; a Settings page updates the daemon
+// indicator and its own refresh hook, app.onRefresh. The sidebar's Refresh
+// button and ⌘R run refreshNow(), which also re-loads a clean settings form.
+// A page calls app.bump() after an action whose result arrives a little
+// later (a review, a brief, a pause).
 // The PR details page opens at a PR with `#page=pr&pr=<url-encoded key>`,
 // or prxApp.openPr(key) / app.openPr(key) once the window is up.
 (function () {
@@ -23,6 +32,10 @@
   const renderers = window.prxPageRenderers || {};
 
   const POLL_MS = 10000;
+  // app.bump(): refresh now, then again after each of these.
+  const BUMP_MS = [1000, 3000, 6000];
+  // How long "Updated just now" stays next to the daemon indicator.
+  const NOTE_MS = 4000;
   const state = {
     loaded: null, draft: null, dirty: false, saving: false, offline: false,
     page: S.pageFromHash(window.location && window.location.hash) || "general",
@@ -40,6 +53,11 @@
     browsers: null, browsersAsked: false,
     // The config changed outside this window while it had unsaved edits.
     external: false,
+    // Freshness: the settings page's refresh hook (app.onRefresh), the
+    // live refresh and the status read in flight (push refreshes join them
+    // instead of starting another), app.bump()'s timers, the manual
+    // refresh in flight, and the counter that expires its note.
+    hook: null, liveBusy: null, statusBusy: null, bumps: [], refreshing: null, note: 0,
   };
   const pageNode = document.getElementById("page");
   const statusNode = document.getElementById("save-status");
@@ -47,6 +65,8 @@
   const saveButton = document.getElementById("save");
   const revertButton = document.getElementById("revert");
   const daemonNode = document.getElementById("daemon");
+  const refreshButton = document.getElementById("refresh");
+  const refreshNote = document.getElementById("refresh-status");
 
   function setStatus(kind, text) {
     statusNode.className = "status " + (kind || "");
@@ -125,6 +145,9 @@
     state.page = renderers[id] ? id : "general";
     state.registry = {};
     state.live = null;
+    state.hook = null;
+    state.liveBusy = null;
+    cancelBumps();
     state.mount += 1;
     pageNode.replaceChildren();
     const current = S.navPage(state.page);
@@ -188,6 +211,7 @@
     state.loading = true;
     return bridge.getConfig().then(function (config) {
       state.loading = false;
+      state.loadError = null;
       state.offline = false;
       updateDaemon();
       if (quiet && state.loaded && JSON.stringify(config) === JSON.stringify(state.loaded)) return;
@@ -202,10 +226,14 @@
       updateDaemon();
       // Overview pages poll on their own; re-mounting would reset them.
       if (!isOverview(state.page)) show(state.page, !first);
+      // An Overview page that drew before this config arrived (the host's
+      // configChanged, a save) draws again with it.
+      else if (!first) refreshLive(true);
       if (first || !state.found) discover();
       discoverBrowsers();
     }, function (error) {
       state.loading = false;
+      state.loadError = error;
       state.offline = error.kind === "offline";
       updateDaemon();
       if (quiet) return;
@@ -301,7 +329,7 @@
   // window's own save): nothing to do. Clean form: re-load it in place.
   // Unsaved edits, or the raw text page: keep them and say so.
   function configChanged(revision) {
-    if (state.live && state.live.refresh) state.live.refresh();
+    refreshLive(true);
     if (!state.loaded || state.saving || state.loading) return;
     if (revision != null && state.loaded.config_revision === revision) return;
     if (state.dirty || state.page === "raw") {
@@ -310,6 +338,126 @@
       return;
     }
     load(true, true);
+  }
+
+  // ---- freshness -----------------------------------------------------------
+
+  function cancelBumps() {
+    const timers = state.bumps;
+    state.bumps = [];
+    if (typeof clearTimeout === "function") timers.forEach(function (t) { clearTimeout(t); });
+  }
+
+  // Refresh the mounted Overview page; false when there is none. `force`
+  // always asks the page (after an action: an answer already on its way
+  // may predate it); otherwise a refresh in flight is joined.
+  function refreshLive(force) {
+    const live = state.live;
+    if (!live || !live.refresh) return false;
+    if (!force && state.liveBusy) return state.liveBusy;
+    const pending = live.refresh();
+    if (!pending || typeof pending.then !== "function") return Promise.resolve();
+    function done() { if (state.liveBusy === tracked) state.liveBusy = null; }
+    const tracked = pending.then(done, done);
+    state.liveBusy = tracked;
+    return tracked;
+  }
+
+  // A Settings page has no poller of its own: read the daemon's status for
+  // the sidebar indicator, hand it to the page's hook (app.onRefresh), and
+  // notice a config revision this window is not showing. Never touches the
+  // draft. Resolves to the error, or null.
+  function refreshStatus() {
+    if (state.statusBusy) return state.statusBusy;
+    const mount = state.mount;
+    state.statusBusy = bridge.call("status.get", {}).then(function (status) {
+      state.statusBusy = null;
+      app.online(true);
+      if (mount === state.mount && state.hook) state.hook(status, null);
+      const revision = status && status.config_revision;
+      if (typeof revision === "number" && state.loaded && typeof state.loaded.config_revision === "number") configChanged(revision);
+      return null;
+    }, function (error) {
+      state.statusBusy = null;
+      if (error && error.kind === "offline") app.online(false);
+      if (mount === state.mount && state.hook) state.hook(null, error || new Error("failed"));
+      return error || new Error("failed");
+    });
+    return state.statusBusy;
+  }
+
+  function refreshPage(force) {
+    return refreshLive(force) || refreshStatus();
+  }
+
+  // The host's push (prxApp.refresh()): sent after a daemon poll that
+  // changed something or found the daemon gone or back, not after each one.
+  function refresh() {
+    if (document.visibilityState !== "visible") return;
+    refreshPage(false);
+  }
+
+  // A page asked the daemon for something that lands a little later.
+  function bump() {
+    const mount = state.mount;
+    cancelBumps();
+    refreshPage(true);
+    if (typeof setTimeout !== "function") return;
+    state.bumps = BUMP_MS.map(function (ms) {
+      return setTimeout(function () { if (mount === state.mount) refreshPage(true); }, ms);
+    });
+  }
+
+  function setRefreshNote(kind, text) {
+    state.note += 1;
+    if (!refreshNote) return;
+    refreshNote.className = "refresh-status " + (kind || "");
+    refreshNote.textContent = text || "";
+    refreshNote.hidden = !text;
+    const shown = state.note;
+    if (text && kind !== "error" && typeof setTimeout === "function") {
+      setTimeout(function () { if (state.note === shown) setRefreshNote("", ""); }, NOTE_MS);
+    }
+  }
+
+  // The Refresh button and ⌘R. Overview page: ask it again. Settings page
+  // with nothing unsaved: re-load the config, what is installed, and (on
+  // Repos & Orgs) the repository list. Unsaved edits or the raw text: keep
+  // them, and say so when the daemon runs another revision.
+  function refreshNow() {
+    if (state.refreshing) return state.refreshing;
+    // Commit a field that is still focused (its change event fires on blur).
+    if (document.activeElement && document.activeElement !== document.body && document.activeElement.blur) document.activeElement.blur();
+    if (refreshButton) refreshButton.setAttribute("aria-busy", "true");
+    setRefreshNote("", "");
+    // The menu bar catches up too; a host without the method is fine.
+    Promise.resolve(bridge.call("app.refresh", {})).then(null, function () {});
+    let work;
+    if (state.live && state.live.refresh) {
+      work = refreshLive(true).then(function () { return state.offline ? { kind: "offline" } : null; });
+    } else if (state.dirty || state.saving || state.loading || state.page === "raw") {
+      work = refreshStatus();
+    } else {
+      work = load(true).then(function () {
+        if (state.loadError) return state.loadError;
+        discover();
+        if (state.page === "repos") {
+          return loadRepos(true).then(function (repos) {
+            if (state.page === "repos" && !state.dirty) show("repos", true);
+            return repos.status === "error" ? { message: repos.error } : null;
+          });
+        }
+        return null;
+      });
+    }
+    function settle(error) {
+      state.refreshing = null;
+      if (refreshButton) refreshButton.removeAttribute("aria-busy");
+      if (error) setRefreshNote("error", error.kind === "offline" ? "" : (error.message || String(error)));
+      else setRefreshNote("ok", "Updated just now");
+    }
+    state.refreshing = work.then(settle, function (error) { settle(error || new Error("failed")); });
+    return state.refreshing;
   }
 
   function openPr(key) {
@@ -379,6 +527,14 @@
       // The daemon came back: settings pages need the config too.
       if (up && !state.loaded && !state.loading) load(true);
     },
+    // Refresh the current page now and a few more times over the next
+    // seconds, while it stays mounted (after a review, brief, or pause
+    // request, whose result lands a little later).
+    bump: bump,
+    // A Settings page's refresh hook: `hook(status, error)` gets each
+    // status.get the shell reads while the page is mounted (the host's
+    // push, the 10 s poll, bump, Refresh).
+    onRefresh: function (hook) { state.hook = hook || null; },
     select: function (entity) { state.ui.selection = entity; show(state.page, true); },
     // Re-render the current page in place; `focusPath` puts focus back.
     rerender: function (focusPath) {
@@ -412,12 +568,21 @@
       // The raw view saves its own text, not the form draft.
       const rawSave = state.page === "raw" && document.getElementById("raw-save");
       if (rawSave) rawSave.click(); else save();
+    } else if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key === "r") {
+      e.preventDefault();
+      refreshNow();
     }
   });
+  if (refreshButton) {
+    refreshButton.append(UI.icon("refresh"));
+    refreshButton.addEventListener("click", function () { refreshNow(); });
+  }
   // The file is the source of truth: pick up external edits on focus
   // unless the user has unsaved changes here (the raw page reloads only on
   // its Reload button, so in-progress text is never replaced).
   window.addEventListener("focus", function () {
+    // The Overview page first: what it shows may have changed in the menu.
+    refreshLive(false);
     if (!state.dirty && !state.saving && state.page !== "raw") load(true, true);
   });
   window.addEventListener("hashchange", function () {
@@ -427,13 +592,19 @@
     else if (page && page !== state.page) show(page);
   });
   function poll() {
-    if (state.live && state.live.refresh && document.visibilityState === "visible") state.live.refresh();
+    const visible = document.visibilityState === "visible";
+    if (state.live && state.live.refresh) {
+      if (visible) refreshLive(false);
+    }
     // A settings page opened before the daemon was up loads once it answers.
     else if (state.offline && !state.loading && !state.dirty) load(true, true);
+    // Otherwise keep the daemon indicator (and the page's hook) current.
+    else if (visible) refreshStatus();
   }
   setInterval(poll, POLL_MS);
   document.addEventListener("visibilitychange", poll);
-  window.prxApp = Object.freeze({ show: show, go: show, openPr: openPr, app: app, state: state, configChanged: configChanged });
+  window.prxApp = Object.freeze({ show: show, go: show, openPr: openPr, app: app, state: state, configChanged: configChanged,
+    refresh: refresh, refreshNow: refreshNow });
   updateDaemon();
   show(state.page);
   load(false);

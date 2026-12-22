@@ -54,7 +54,8 @@ bars), rendered at 1x/2x/3x. States differ by shape, in precedence order: **offl
 `daemon.port`/`daemon.token` on every poll), **paused / stopped** (pause bars — a pause, or review
 mode `off`), **bell** (a small bell — ready or blocked PRs you have not opened yet),
 **reviewing** (three dots — reviews in flight), **attention** (a solid dot), and **idle** (the
-bare mark). The number of PRs needing attention (`reviewed_changes_requested` + `in_review`) is
+bare mark). The number of PRs needing attention (changes requested, in review, and PRs whose
+last review failed) is
 the status item's **title**, beside the glyph in the menu bar's font — shown in every online
 state, capped at `99+`, hidden offline; the tooltip says the state in words. While the bell is
 on, the title adds `✓N` for ready PRs and `✕N` for blocked PRs not opened yet (for example
@@ -83,7 +84,8 @@ relative time (*2 PRs need attention · checked 2m ago · next in 13m*; while pa
 countdown takes the "next" slot: *· paused, 1h 12m left*). Its symbol follows the menu bar
 glyph (paused, reviewing, attention, all clear). Hold ⌥ to turn it into the diagnostics line:
 *PRX 1.1.0 · daemon 1.1.0 · pid 4242 · up 3h · 166 PRs · 1 reviewing · 0 queued*. A second line
-appears only for something extra: the outcome of the last action, or a daemon health problem
+appears only for something extra: the outcome of the last action (it leaves after a minute; a
+failed review, approval, or block also raises a banner), or a daemon health problem
 with its fix — *config.yml not loaded: … — Open…* (opens the raw config), *Sync failing 2h 5m
 (acme/api): … — Restart daemon* (the last 3 or more polls of GitHub failed; see
 [Troubleshooting](../troubleshooting.md#prx-shows-github-sync-failing)), *Daemon 1.0.0 is
@@ -144,7 +146,10 @@ PR rows read `org/repo#n · author · age — title — summary`, where age is t
 the PR was opened (`45m`, `2h`, `3d`, `5w`). The summary is the one-line verdict of the latest
 review (*Retries can double-charge*); a row without one says where the PR stands instead (*ready
 for review*, *cooling down: review in 20m*, *review in progress*, *Skipped — draft*, *snoozed until
-next push*, *merged*, *closed*). A skipped row says which rule skipped it (*Skipped — author
+next push*, *merged*, *closed*). A PR whose last review failed reads *last review failed: engine
+timed out: …* with the failed symbol (red `exclamationmark.triangle.fill`) until a review of it
+completes, and its submenu has a *Last review failed: …* line (hover it for the whole reason).
+A skipped row says which rule skipped it (*Skipped — author
 dependabot[bot] excluded*, *Skipped — label wip excluded*, *Skipped — branch release/1.2 matches
 release/\**), and a PR whose diff is over the caps says by how much (*Skipped — 2,140 lines changed
 (limit 1,500)*). Long titles and summaries are cut short so the menu
@@ -182,7 +187,9 @@ Terminal window running `prx chat` for the PR ([Review Chat](review-chat.md); it
 merged/closed PRs); *Approve…* (the human-only approve path), *Block (request
 changes)…* — or *Unblock* when prx's identity holds the PR's request-changes review — *Snooze*
 (1 h / 2 h / 4 h / until next push), and one skip toggle keyed on the PR's state: *Ignore*,
-*Stop ignoring* (ignored PRs), or *Unsnooze* (snoozed PRs, which offer no *Ignore*). Approve and
+*Stop ignoring* (ignored PRs), or *Unsnooze* (snoozed PRs, which offer no *Ignore*). A timed
+snooze sleeps through pushes: when it ends, or on *Unsnooze*, a reviewed PR that was pushed to
+meanwhile is queued for re-review; *until next push* wakes on the push itself. Approve and
 Block post a review to GitHub as you, so they ask for confirmation first. The review actions
 (and the *Review PR…* panel) ask first too when the PR is skipped or its diff is over the caps: an
 alert titled *Review acme/api#42 anyway?* lists why (*Skipped — draft*, *Large PR — 2,140 lines
@@ -255,13 +262,22 @@ The PRX window (titled *PRX*, with the PRX app menu: *About PRX*, *Settings…* 
 [settings app](#settings) pages). Footer *Open PRX* (or launching PRX again) opens it on
 *Dashboard*; *Settings…* (or
 **⌘,**) opens it on *General*. Either entry focuses an already-open window and switches to its page;
-an unsaved settings draft survives page switches. The Overview pages refresh about every 10 s while
-visible and show an offline state (with a retry) when the daemon is down:
+an unsaved settings draft survives page switches. The Overview pages refresh when the app sees
+a change in the daemon's state, right after an action you take on them, and otherwise about every
+10 s while visible; they show an offline state (with a retry) when the daemon is down. The
+*Refresh* button beside the daemon indicator in the sidebar, or **⌘R**, refreshes the current
+page now (and the menu with it); on a Settings page it re-loads the form unless you have unsaved
+edits, which are kept.
+
+A PR whose last review failed is marked *Failed* on every Overview page, with the reason: see
+[A review failed](../troubleshooting.md#a-review-failed).
 
 - **Dashboard** — the review mode beside the pause (*Pause for…* 30 min / 1 h / 2 h / 4 h; while
   paused its countdown, e.g. *Paused, 45m left*, and *Resume reviews*), headline counts, the PRs needing attention
-  (each with its brief card, below),
-  recent activity, and the last 7 days' tokens and cost (runs without usage data are noted).
+  (each with its brief card, below; a failed review counts, with its kind, such as *Engine timed
+  out*),
+  recent activity (a failed review with its reason), and the last 7 days' tokens and cost (runs without usage data are noted). A row that names a PR
+  opens its [details page](#pr-details).
 - **Pull requests** — a table of tracked PRs, sortable and filterable by repo, state, and text,
   initially in `menu.sort` order. Row actions: *Open*, *Review*, *Review with* (engine picker),
   *Review without posting*, *Review with prompt* (prompt, engine, post), and *Open Review Chat…*
@@ -271,11 +287,15 @@ visible and show an offline state (with a retry) when the daemon is down:
   the full [brief](briefs.md), when it was created and last updated, a *Stale* marker when newer
   commits were pushed since, and *Regenerate* (*Write brief* when there is none), which shows
   *Writing brief…* until the brief's `updated_at` changes, or the error inline when the run fails.
-  *Show details* (in the detail row and in the row's ⋯ menu) opens the PR's details page.
+  *Show details* (in the detail row and in the row's ⋯ menu) opens the PR's details page. A PR
+  whose last review failed has the state *Failed* with the kind of failure under it, and the
+  reason in its detail row. A result note such as *Queued …* leaves after 30 seconds or once the
+  review lands; errors stay.
 - **History** — newest-first events with the engine, tokens, and a *not posted* marker; filters by
   repo, event type, and engine; *Load more* pages back (`GET /history?before=`); a completed
   review opens a detail view with its brief and its *Review usage* / *Brief usage*; an on-demand
-  brief run (event *Brief*) opens to its brief and *Brief usage*.
+  brief run (event *Brief*) opens to its brief and *Brief usage*; a failed review opens to *Why
+  it failed*. *Show details* on an entry opens the PR's details page.
 - **Usage & stats** — a stacked-bar chart of input and output tokens with *bucket* (day / week /
   month), *window* (7d / 30d / 90d / all), and *group* (none / engine / repo / PR / session)
   toggles, a per-group totals table, the overall totals with a *runs without usage data* callout,
@@ -285,7 +305,8 @@ visible and show an offline state (with a retry) when the daemon is down:
 ### PR details
 
 One PR on its own page, opened from the menu bar (*Show details…*, or a click on the brief
-preview) or from *Show details* on the Pull requests page; *‹ Pull requests* goes back. It shows:
+preview), from *Show details* on the Pull requests and History pages, from a Dashboard row, or from
+a click on a *Review failed* banner; *‹ Pull requests* goes back. It shows:
 
 - the title, `repo#number`, author, how long ago the PR was opened, and its state, with the
   reason when prx is not reviewing it (*author dependabot[bot] excluded*, *Review skipped — 2,140
@@ -296,6 +317,9 @@ preview) or from *Show details* on the Pull requests page; *‹ Pull requests* g
   same requests as the Pull requests page, with the same pre-flight: a PR that is skipped or over
   the diff caps asks *Review … anyway?* first and is reviewed only on *Review anyway*. Nothing
   here approves;
+- when the last review failed, a banner with the kind of failure, the reason, the engine, how long
+  ago, and the number of attempts, with *Retry review* (the same request as *Review*). It goes
+  away while the retry runs and once a review completes;
 - the brief card, with the brief in large type you can select and copy, and *Write brief* /
   *Regenerate*;
 - the **latest review**: verdict, blocking and nit counts, when, with which engine, how long it

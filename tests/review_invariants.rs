@@ -286,6 +286,7 @@ fn pr(number: u64, head: &str, is_draft: bool) -> PrSummary {
         is_draft,
         created_at: OLD.parse::<DateTime<Utc>>().unwrap(),
         url: format!("https://github.com/org/one/pull/{number}"),
+        labels: Vec::new(),
     }
 }
 
@@ -608,15 +609,16 @@ async fn inline_comments_need_a_full_anchor_and_carry_text_verbatim() {
             },
         )
     };
+    // The review body goes first; the inline comments follow it.
     assert_eq!(
-        writes[..2],
+        writes[1..],
         [
             inline(&format!("blocking: {HOSTILE}"), hostile_path, 7),
             inline("nit: rename", "src/b.rs", 2),
         ]
     );
-    let [_, _, Write::Review(1, ReviewFlag::RequestChanges, body)] = &writes[..] else {
-        panic!("expected two inline comments then one review, got {writes:?}");
+    let [Write::Review(1, ReviewFlag::RequestChanges, body), _, _] = &writes[..] else {
+        panic!("expected one review then two inline comments, got {writes:?}");
     };
     for text in [
         HOSTILE,
@@ -672,7 +674,11 @@ async fn a_failed_inline_comment_does_not_stop_the_review() {
     let writes = world.writer.writes();
     assert_eq!(writes.len(), 3, "{writes:?}");
     assert!(
-        matches!(&writes[2], Write::Review(1, ReviewFlag::RequestChanges, body) if body.contains("outside the diff")),
+        matches!(&writes[0], Write::Review(1, ReviewFlag::RequestChanges, body) if body.contains("outside the diff")),
+        "{writes:?}"
+    );
+    assert!(
+        matches!(writes[1..], [Write::Inline(..), Write::Inline(..)]),
         "{writes:?}"
     );
     assert_eq!(world.rec().state, PrState::ReviewedChangesRequested);
@@ -838,6 +844,16 @@ async fn a_failed_review_post_fails_the_review_and_keeps_the_pr_reviewable() {
     assert!(reason.starts_with("posting review failed:"), "{reason}");
     assert!(reason.contains("gh auth login"), "{reason}");
     assert_eq!(engine.run_count(), 1);
+    // The body is posted before any inline comment, so a body that fails
+    // leaves no inline comment behind for the retry to post a second time.
+    let writes = world.writer.writes();
+    assert!(
+        matches!(
+            writes[..],
+            [Write::Review(1, ReviewFlag::RequestChanges, _)]
+        ),
+        "{writes:?}"
+    );
 
     let rec = world.rec();
     assert_eq!(rec.state, PrState::Pending);
@@ -979,6 +995,20 @@ async fn diff_caps_are_inclusive_and_an_oversized_diff_runs_nothing() {
         );
         assert!(world.store.load().unwrap().prs[KEY].diff_too_large);
 
+        // The scheduler offers the still-oversized PR again on every poll:
+        // the same skip is not announced or recorded a second time.
+        let banners = world.notifier.0.lock().unwrap().len();
+        let again = world.review(&engine).await.unwrap();
+        assert_eq!(again, outcome, "{detail:?}");
+        assert_eq!(engine.run_count(), 0, "{detail:?}");
+        assert!(
+            matches!(world.history()[..], [HistoryEntry::ReviewSkipped { .. }]),
+            "{:?}",
+            world.history()
+        );
+        assert_eq!(world.notifier.0.lock().unwrap().len(), banners);
+        assert!(world.rec().diff_too_large);
+
         // Exactly at both caps the review runs, and the flag is cleared.
         world.reader.set_detail(Ok(over(2, 4, 6)));
         completed(world.review(&engine).await);
@@ -1079,6 +1109,7 @@ async fn fail_before_run_is_a_recorded_failure_with_no_side_effects_on_github() 
         .fail_before_run(
             &mut state,
             KEY,
+            prx::failure::FailureKind::EngineConfig,
             "engine 'gone' is no longer configured".into(),
         )
         .await;
@@ -1087,10 +1118,71 @@ async fn fail_before_run_is_a_recorded_failure_with_no_side_effects_on_github() 
     assert!(world.writer.writes().is_empty());
     assert_eq!(state.prs[KEY].state, PrState::Pending);
     assert_eq!(state.prs[KEY].review_attempts, 1);
+    // The reason is on the record and in the history entry.
+    let failure = state.prs[KEY].last_failure.as_ref().expect("last_failure");
+    assert_eq!(failure.kind, prx::failure::FailureKind::EngineConfig);
+    assert_eq!(failure.message, "engine 'gone' is no longer configured");
     assert!(matches!(
-        world.outcomes()[..],
-        [HistoryEntry::ReviewFailed { .. }]
+        &world.outcomes()[..],
+        [HistoryEntry::ReviewFailed {
+            kind: Some(prx::failure::FailureKind::EngineConfig),
+            reason: Some(reason),
+            ..
+        }] if reason == "engine 'gone' is no longer configured"
     ));
+}
+
+/// What a failed review leaves behind is safe to show: the reason is one
+/// line, capped, and carries no token the engine echoed. A failed PR read
+/// is marked so the daemon can record it, while the run itself still
+/// changes nothing.
+#[tokio::test]
+async fn a_recorded_failure_is_sanitised_and_a_failed_read_is_marked() {
+    let _guard = ENV_LOCK.lock().await;
+    let mut world = World::new("", vec![pr(1, "aaaa", false)]).await;
+    let noisy = format!(
+        "\u{1b}[31mfatal\u{1b}[0m: auth with ghp_abcdefghijklmnopqrstuvwxyz0123456789 failed\n{}",
+        "trace line\n".repeat(200)
+    );
+    let engine = ScriptedEngine::new(vec![
+        Err(AgentError::CommandFailed {
+            command: "agent".into(),
+            stderr: noisy.clone(),
+        }),
+        Err(AgentError::CommandFailed {
+            command: "agent".into(),
+            stderr: noisy,
+        }),
+    ]);
+    let reason = failed(world.review(&engine).await);
+    let failure = world.rec().last_failure.clone().expect("last_failure");
+    assert_eq!(failure.kind, prx::failure::FailureKind::EngineFailed);
+    assert_eq!(failure.message, reason);
+    assert!(
+        failure.message.chars().count() <= 300,
+        "{}",
+        failure.message
+    );
+    assert!(!failure.message.contains("ghp_"), "{}", failure.message);
+    assert!(!failure.message.contains('\n'), "{}", failure.message);
+    assert!(!failure.message.contains('\u{1b}'), "{}", failure.message);
+    assert!(
+        failure
+            .message
+            .contains("retry failed: agent command failed"),
+        "{}",
+        failure.message
+    );
+
+    // A failed PR read carries the marker and its kind.
+    world.reader.set_detail(Err("HTTP 502: Bad gateway".into()));
+    let engine = ScriptedEngine::new(vec![ok(&manifest("approved", &[]))]);
+    let err = world.review(&engine).await.unwrap_err();
+    let marker = err
+        .downcast_ref::<prx::review::PreRunFailure>()
+        .expect("a failed PR read is marked as a pre-run failure");
+    assert_eq!(marker.kind, prx::failure::FailureKind::GithubRead);
+    assert_eq!(engine.run_count(), 0);
 }
 
 /// Invariants 2 and 3 at the pipeline level: whatever the PR or the caller

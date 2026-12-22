@@ -155,6 +155,26 @@ impl Settings {
     }
 }
 
+impl Settings {
+    /// What the daemon reports changed (a PR, the history, the pause), or
+    /// the daemon went away or came back: an open window re-fetches the
+    /// page it shows (`prxApp.refresh`, `settings-ui/app.js`) instead of
+    /// waiting for its own timer or a manual refresh.
+    pub fn state_changed(&self) {
+        let inner = self.inner.borrow();
+        let Some(open) = &inner.open else { return };
+        if let Err(error) = open.webview.evaluate_script(&state_changed_script()) {
+            eprintln!("prx-menubar: cannot tell the window about the state change: {error}");
+        }
+    }
+}
+
+/// The page call for a state change: re-fetch the live page. Guarded, so
+/// an older page without `refresh` ignores it.
+pub fn state_changed_script() -> String {
+    "window.prxApp && window.prxApp.refresh && window.prxApp.refresh();".to_string()
+}
+
 /// The page call for a config revision change (`null` from a daemon that
 /// reports none).
 pub fn config_changed_script(revision: Option<u64>) -> String {
@@ -445,5 +465,15 @@ mod tests {
             "window.prxApp && window.prxApp.configChanged && window.prxApp.configChanged(7);"
         );
         assert!(config_changed_script(None).ends_with("configChanged(null);"));
+    }
+
+    /// The state-change hook is guarded too (an older page has no
+    /// `refresh`) and takes no arguments: the page re-fetches what it shows.
+    #[test]
+    fn state_changed_script_calls_the_page_refresh() {
+        assert_eq!(
+            state_changed_script(),
+            "window.prxApp && window.prxApp.refresh && window.prxApp.refresh();"
+        );
     }
 }

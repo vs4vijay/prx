@@ -302,6 +302,8 @@ function createDocument() {
   make("span", "brand-mark", aside);
   make("nav", "nav", aside);
   make("p", "daemon", aside);
+  make("button", "refresh", aside);
+  make("p", "refresh-status", aside).hidden = true;
   const main = make("div", "main", doc.body);
   make("main", "page", main);
   const bar = make("footer", "savebar", main);

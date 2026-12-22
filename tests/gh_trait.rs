@@ -74,7 +74,7 @@ async fn gh_cli_parses_list_lifecycle_and_maps_errors() {
     // The exact argv is logged by the fixture.
     let calls = std::fs::read_to_string(&log).unwrap();
     assert!(calls.contains(
-        "pr list -R org/one --json number,title,author,headRefName,headRefOid,isDraft,createdAt,url --state open --limit 200"
+        "pr list -R org/one --json number,title,author,headRefName,headRefOid,isDraft,createdAt,url,labels --state open --limit 200"
     ));
     assert!(calls.contains("pr view 1 -R org/one --json state"));
 
@@ -138,7 +138,7 @@ async fn pr_snapshot_matches_the_list_output_for_the_same_pr() {
 
     let calls = std::fs::read_to_string(&log).unwrap();
     assert!(calls.contains(
-        "pr view 7 -R org/one --json number,title,author,headRefName,headRefOid,isDraft,createdAt,url,state"
+        "pr view 7 -R org/one --json number,title,author,headRefName,headRefOid,isDraft,createdAt,url,labels,state"
     ));
 
     let err = gh.pr_snapshot("org/one", 8).await.unwrap_err();

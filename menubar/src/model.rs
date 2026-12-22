@@ -18,7 +18,7 @@ use chrono::{DateTime, Utc};
 use prx::config::{MenuGroupBy, MenuSort, ReviewMode};
 use prx::history::HistoryEntry;
 use prx::ipc::StatusResponse;
-use prx::state::{PrState, SkipReason};
+use prx::state::{PrState, ReviewFailure, SkipReason};
 use prx::status::StatusEntry;
 
 use crate::actions;
@@ -469,6 +469,43 @@ impl Symbol {
     }
 }
 
+/// How long an action's outcome stays in the menu's header.
+pub const MESSAGE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The last action outcome with the time it was shown. A newer outcome
+/// replaces it; otherwise it leaves the menu [`MESSAGE_TTL`] later (the
+/// shell calls [`MessageLine::expire`] on every poll), so an old "⚠ …" does
+/// not sit in the header for the rest of the day.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MessageLine {
+    shown: Option<(String, std::time::Instant)>,
+}
+
+impl MessageLine {
+    /// Show `text` from `now` on, replacing any earlier line.
+    pub fn set(&mut self, text: impl Into<String>, now: std::time::Instant) {
+        self.shown = Some((text.into(), now));
+    }
+
+    /// The line to render, if one is showing.
+    pub fn text(&self) -> Option<&str> {
+        self.shown.as_ref().map(|(text, _)| text.as_str())
+    }
+
+    /// Drop the line once it is [`MESSAGE_TTL`] old; `true` when one was
+    /// dropped (the menu then needs a rebuild).
+    pub fn expire(&mut self, now: std::time::Instant) -> bool {
+        let expired = self
+            .shown
+            .as_ref()
+            .is_some_and(|(_, at)| now.saturating_duration_since(*at) >= MESSAGE_TTL);
+        if expired {
+            self.shown = None;
+        }
+        expired
+    }
+}
+
 /// A group of items rendered together (separated from other sections).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuSection {
@@ -763,17 +800,22 @@ fn awaiting_human_approval(entry: &StatusEntry) -> bool {
         && entry.human_approved_at.is_none()
 }
 
-/// PRs needing attention: changes requested + reviews in flight (spec:
-/// "Menu bar icon with needs-attention count").
+/// Whether a PR needs attention: changes requested, a review in flight, or
+/// waiting again because its last review run failed. The window's
+/// `needsAttention` (`overview.js`) is the same rule, so the menu bar count
+/// and the window agree.
+pub fn needs_attention(entry: &StatusEntry) -> bool {
+    match entry.state {
+        PrState::ReviewedChangesRequested | PrState::InReview => true,
+        PrState::Pending => entry.last_failure.is_some(),
+        _ => false,
+    }
+}
+
+/// PRs needing attention ([`needs_attention`]; spec: "Menu bar icon with
+/// needs-attention count").
 pub fn attention_count(prs: &[StatusEntry]) -> usize {
-    prs.iter()
-        .filter(|e| {
-            matches!(
-                e.state,
-                PrState::ReviewedChangesRequested | PrState::InReview
-            )
-        })
-        .count()
+    prs.iter().filter(|e| needs_attention(e)).count()
 }
 
 /// Build the online menu model from a fresh `/status` payload and the most
@@ -886,12 +928,7 @@ pub fn build_model(
         let pinned: Vec<&StatusEntry> = sorted
             .iter()
             .copied()
-            .filter(|e| {
-                matches!(
-                    e.state,
-                    PrState::ReviewedChangesRequested | PrState::InReview
-                )
-            })
+            .filter(|e| needs_attention(e))
             .collect();
         if !pinned.is_empty() {
             let mut items = vec![ModelItem::new(
@@ -1514,6 +1551,23 @@ fn pr_item(entry: &StatusEntry, engines: &[String], now: DateTime<Utc>) -> Model
         children
             .push(ModelItem::info(format!("info|skip|{key}"), &line).with_symbol(Symbol::Skipped));
     }
+    // Why the last review run failed (cleared by the daemon when a later
+    // run succeeds). The whole message is the line's tooltip.
+    // The record can keep it in other states: it is shown only while the
+    // PR waits (pending), like the row's failed symbol.
+    if let Some(failure) = entry
+        .last_failure
+        .as_ref()
+        .filter(|_| entry.state == PrState::Pending)
+    {
+        children.push(ModelItem::separator());
+        let mut line = ModelItem::info(format!("info|failure|{key}"), failure_line(failure))
+            .with_symbol(Symbol::Failed);
+        if !failure.message.trim().is_empty() {
+            line = line.with_tooltip(failure.message.trim());
+        }
+        children.push(line);
+    }
     let brief = brief_items(entry, now);
     if !brief.is_empty() {
         children.push(ModelItem::separator());
@@ -1594,6 +1648,8 @@ fn pr_item(entry: &StatusEntry, engines: &[String], now: DateTime<Utc>) -> Model
 /// commits.
 pub fn pr_symbol(entry: &StatusEntry) -> Symbol {
     match entry.state {
+        // Waiting again because its last run failed: say so on the row.
+        PrState::Pending if entry.last_failure.is_some() => Symbol::Failed,
         PrState::Pending if entry.last_verdict.is_some() => Symbol::ReReview,
         // The payload's icon is the only cooldown signal the shell gets.
         PrState::Pending if entry.icon.starts_with('\u{23f3}') => Symbol::CoolingDown,
@@ -1634,6 +1690,22 @@ pub const SUMMARY_MENU_CHARS: usize = 100;
 
 /// Menu length of the drill-down's "Brief failed: …" line.
 const BRIEF_ERROR_MENU_CHARS: usize = 80;
+
+/// Menu length of the message in the drill-down's "Last review failed: …"
+/// line (the whole message is the line's tooltip and on the PR's page).
+const FAILURE_MENU_CHARS: usize = 80;
+
+/// The drill-down's failure line: `Last review failed: <kind>: <message>`,
+/// the message on one line and capped. Plain menu text only.
+pub fn failure_line(failure: &ReviewFailure) -> String {
+    let label = failure.kind.label();
+    let message = truncate_summary(&failure.message, FAILURE_MENU_CHARS);
+    if message.is_empty() {
+        format!("Last review failed: {label}")
+    } else {
+        format!("Last review failed: {label}: {message}")
+    }
+}
 
 /// The drill-down's brief block (task 4.1, spec "Brief in the menu bar"):
 /// with a brief, the verdict line, a preview of the brief (enabled: opens
@@ -1870,7 +1942,11 @@ fn history_line(entry: &HistoryEntry, now: DateTime<Utc>) -> String {
             )
         }
         HistoryEntry::ReviewStarted { .. } => "Review started".to_string(),
-        HistoryEntry::ReviewFailed { .. } => "Review failed".to_string(),
+        // The kind is absent from entries an older daemon wrote.
+        HistoryEntry::ReviewFailed {
+            kind: Some(kind), ..
+        } => format!("Review failed: {}", kind.label()),
+        HistoryEntry::ReviewFailed { kind: None, .. } => "Review failed".to_string(),
         HistoryEntry::ReviewSkipped { reason, .. } => format!("Review skipped: {reason}"),
         HistoryEntry::PrMerged { .. } => "Merged".to_string(),
         HistoryEntry::PrClosed { .. } => "Closed".to_string(),
@@ -1941,6 +2017,8 @@ mod tests {
             html_url: String::new(),
             human_approved_at: None,
             engine: None,
+            last_failure: None,
+            review_attempts: 0,
         }
     }
 
@@ -2115,6 +2193,7 @@ mod tests {
             review_session_info: None,
             last_manifest: None,
             review_attempts: 0,
+            last_failure: None,
             diff_too_large: false,
             skip_detail: None,
             human_approved_at: None,
@@ -2223,7 +2302,7 @@ mod tests {
     }
 
     #[test]
-    fn attention_count_is_changes_requested_plus_in_review() {
+    fn attention_count_is_changes_requested_in_review_and_pending_after_a_failed_review() {
         let model = build(
             &status(vec![
                 entry("org/r#1", PrState::InReview, "a", "s"),
@@ -2242,6 +2321,45 @@ mod tests {
             &[],
         );
         assert_eq!(model.attention, 3);
+    }
+
+    /// A pending PR whose last review run failed counts too (as in the
+    /// window's `needsAttention`), and is pinned under "Needs attention"
+    /// when the menu is not grouped by lifecycle. A failure left on a PR in
+    /// another state does not count.
+    #[test]
+    fn a_failed_review_counts_as_needing_attention() {
+        use prx::failure::FailureKind;
+        let mut failed = entry("org/r#4", PrState::Pending, "d", "ready");
+        failed.last_failure = Some(failure(FailureKind::EngineFailed, "exit 1"));
+        let mut skipped = entry("org/r#6", PrState::Skipped, "f", "snoozed");
+        skipped.last_failure = Some(failure(FailureKind::EngineFailed, "exit 1"));
+        assert!(needs_attention(&failed));
+        assert!(!needs_attention(&skipped));
+        let mut payload = status(vec![
+            entry("org/r#1", PrState::InReview, "a", "s"),
+            entry("org/r#3", PrState::Pending, "c", "ready"),
+            failed,
+            skipped,
+        ]);
+        assert_eq!(attention_count(&payload.prs), 2);
+        let model = build(&payload, &[]);
+        assert_eq!(model.attention, 2);
+        let headline = &find(&model, "info|attention").unwrap().label;
+        assert!(headline.starts_with("2 PRs need attention"), "{headline}");
+        // Lifecycle grouping keeps it under "Needs review" (failed symbol).
+        assert!(find(&model, "info|group|attention").is_none());
+
+        payload.menu.group_by = MenuGroupBy::Repo;
+        let model = build(&payload, &[]);
+        let pinned = model
+            .sections
+            .iter()
+            .find(|s| s.items[0].id == "info|group|attention")
+            .expect("the pinned group");
+        assert_eq!(pinned.items[0].label, "Needs attention (2)");
+        let ids: Vec<&str> = pinned.items[1..].iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["pr|org/r#1", "pr|org/r#4"]);
     }
 
     #[test]
@@ -3635,6 +3753,128 @@ mod tests {
         );
         assert!(line.label.chars().count() <= "Brief failed: ".len() + 80);
         assert!(find(&model, "brief|o/r#3").unwrap().enabled);
+    }
+
+    fn failure(kind: prx::failure::FailureKind, message: &str) -> ReviewFailure {
+        ReviewFailure {
+            at: now(),
+            kind,
+            message: message.to_string(),
+            engine: Some("claude".to_string()),
+        }
+    }
+
+    /// A PR whose last review run failed shows the failed symbol while it
+    /// waits, and its drill-down says what kind of failure and why, on one
+    /// capped line with the whole message as the tooltip.
+    #[test]
+    fn a_failed_review_marks_the_row_and_explains_in_the_drill_down() {
+        use prx::failure::FailureKind;
+        let long = format!("timed out after 600s\n{}", "x".repeat(300));
+        let mut pr = entry("o/r#3", PrState::Pending, "t", "s");
+        pr.last_failure = Some(failure(FailureKind::EngineTimeout, &long));
+        // A PR reviewed before keeps the failed symbol over "re-review".
+        let mut again = entry("o/r#4", PrState::Pending, "t", "s");
+        again.last_verdict = Some(Verdict::Approved);
+        again.last_failure = Some(failure(FailureKind::EngineNotFound, ""));
+        let fine = entry("o/r#5", PrState::Pending, "t", "s");
+        assert_eq!(pr_symbol(&pr), Symbol::Failed);
+        assert_eq!(pr_symbol(&again), Symbol::Failed);
+        assert_eq!(pr_symbol(&fine), Symbol::NeedsReview);
+
+        let model = build(&status(vec![pr, again, fine]), &[]);
+        assert_eq!(
+            find(&model, "pr|o/r#3").unwrap().symbol,
+            Some(Symbol::Failed)
+        );
+        let line = find(&model, "info|failure|o/r#3").unwrap();
+        assert!(!line.enabled, "an info line");
+        assert_eq!(line.symbol, Some(Symbol::Failed));
+        assert!(
+            line.label
+                .starts_with("Last review failed: engine timed out: timed out after 600s x"),
+            "{}",
+            line.label
+        );
+        assert_eq!(
+            line.label.chars().count(),
+            "Last review failed: engine timed out: ".chars().count() + FAILURE_MENU_CHARS
+        );
+        assert_eq!(line.tooltip.as_deref(), Some(long.as_str()));
+        // Above the review actions, so the reason is read before a retry.
+        let ids = child_ids(&model, "pr|o/r#3");
+        let at = |id: &str| ids.iter().position(|i| i == id).unwrap();
+        assert!(at("info|failure|o/r#3") < at("review|o/r#3"), "{ids:?}");
+
+        // No message: the kind alone, and no empty tooltip.
+        let bare = find(&model, "info|failure|o/r#4").unwrap();
+        assert_eq!(bare.label, "Last review failed: engine not found");
+        assert_eq!(bare.tooltip, None);
+        assert!(find(&model, "info|failure|o/r#5").is_none());
+
+        // A failure the record still carries in another state is not shown.
+        for state in [
+            PrState::InReview,
+            PrState::ReviewedApproved,
+            PrState::Skipped,
+        ] {
+            let mut other = entry("o/r#6", state, "t", "s");
+            other.last_failure = Some(failure(FailureKind::EngineFailed, "exit 1"));
+            assert_ne!(pr_symbol(&other), Symbol::Failed, "{state:?}");
+            let model = build(&status(vec![other]), &[]);
+            assert!(find(&model, "info|failure|o/r#6").is_none(), "{state:?}");
+        }
+    }
+
+    /// A failed review's History row names the kind of failure; an entry
+    /// from an older daemon (no kind) reads as before.
+    #[test]
+    fn history_names_the_kind_of_a_failed_review() {
+        let failed = |kind| HistoryEntry::ReviewFailed {
+            ts: now(),
+            repo: "o/r".into(),
+            number: 3,
+            title: "t".into(),
+            author: "a".into(),
+            agent: None,
+            usage: None,
+            reason: Some("engine `claude` not found".into()),
+            kind,
+        };
+        let with_kind = failed(Some(prx::failure::FailureKind::EngineNotFound));
+        assert!(
+            history_line(&with_kind, now()).contains("Review failed: engine not found"),
+            "{}",
+            history_line(&with_kind, now())
+        );
+        assert_eq!(history_symbol(&with_kind), Symbol::Failed);
+        let line = history_line(&failed(None), now());
+        assert!(line.contains("\u{2014} Review failed \u{b7}"), "{line}");
+    }
+
+    /// An action's outcome line leaves the menu a minute after it was
+    /// shown; a newer one replaces it and starts its own minute.
+    #[test]
+    fn the_message_line_expires_after_its_ttl() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut line = MessageLine::default();
+        assert_eq!(line.text(), None);
+        assert!(!line.expire(start), "nothing to drop");
+
+        line.set("\u{26a0} daemon refused", start);
+        assert_eq!(line.text(), Some("\u{26a0} daemon refused"));
+        assert!(!line.expire(start + MESSAGE_TTL - Duration::from_secs(1)));
+        assert!(line.text().is_some());
+
+        // A newer outcome restarts the clock.
+        let later = start + Duration::from_secs(50);
+        line.set("\u{2713} snoozed", later);
+        assert!(!line.expire(start + MESSAGE_TTL));
+        assert_eq!(line.text(), Some("\u{2713} snoozed"));
+        assert!(line.expire(later + MESSAGE_TTL));
+        assert_eq!(line.text(), None);
+        assert!(!line.expire(later + MESSAGE_TTL), "dropped once");
     }
 
     #[test]

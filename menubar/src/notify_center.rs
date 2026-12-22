@@ -25,6 +25,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use block2::{DynBlock, RcBlock};
@@ -47,6 +48,24 @@ const SETTINGS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// `userInfo` key carrying the PR's web URL for click-through.
 const URL_KEY: &str = "url";
+
+/// `userInfo` key carrying the PRX window page a click opens instead of the
+/// URL (a failed review's PR page, History for a burst).
+const PAGE_KEY: &str = "page";
+
+/// Longest page location a click may carry (a `pr:<key>` location is far
+/// shorter).
+const MAX_PAGE_CHARS: usize = 300;
+
+/// Opens the PRX window on a page, from any thread (the app enqueues it for
+/// the main thread). Registered once at start; absent in a process without
+/// a window, where a click falls back to the banner's URL.
+static WINDOW_OPENER: OnceLock<Box<dyn Fn(String) + Send + Sync>> = OnceLock::new();
+
+/// Register how a banner click opens the PRX window (once, at start).
+pub fn set_window_opener(open: Box<dyn Fn(String) + Send + Sync>) {
+    let _ = WINDOW_OPENER.set(open);
+}
 
 /// Set once by [`init`]: the process runs from a bundle, so the center may
 /// be used.
@@ -121,6 +140,49 @@ pub struct Notice {
     pub thread: String,
     /// The PR's web URL for click-through.
     pub url: Option<String>,
+    /// The PRX window page a click opens instead of the URL.
+    pub page: Option<String>,
+}
+
+impl Notice {
+    /// The `userInfo` entries a click needs: the URL and the window page.
+    pub fn user_info(&self) -> Vec<(&'static str, &str)> {
+        let mut entries = Vec::new();
+        if let Some(url) = &self.url {
+            entries.push((URL_KEY, url.as_str()));
+        }
+        if let Some(page) = &self.page {
+            entries.push((PAGE_KEY, page.as_str()));
+        }
+        entries
+    }
+}
+
+/// What a click on a banner does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Click {
+    /// Open the PRX window on this page (`pr:<key>`, `history`).
+    Window(String),
+    /// Open this web URL in the repo's browser.
+    Url(String),
+    /// Nothing to open.
+    Nothing,
+}
+
+/// The click a banner's `userInfo` asks for. The window page wins when the
+/// app can open its window (`can_open_window`); otherwise, and for banners
+/// without one, the web URL. The page is only ever handed to the window,
+/// which validates it ([`crate::settings::assets::go_script`]).
+pub fn click_target(page: Option<String>, url: Option<String>, can_open_window: bool) -> Click {
+    let page = page
+        .map(|page| page.trim().to_string())
+        .filter(|page| !page.is_empty() && page.chars().count() <= MAX_PAGE_CHARS)
+        .filter(|_| can_open_window);
+    match (page, click_url(url)) {
+        (Some(page), _) => Click::Window(page),
+        (None, Some(url)) => Click::Url(url),
+        (None, None) => Click::Nothing,
+    }
 }
 
 /// The request for `banner`; `stamp` makes the identifier unique.
@@ -138,6 +200,7 @@ pub fn notice(banner: &Banner, stamp: u128) -> Notice {
         sound: banner.sound.clone(),
         thread,
         url: banner.url.clone(),
+        page: banner.page.clone(),
     }
 }
 
@@ -178,19 +241,29 @@ define_class!(
             completion_handler: &DynBlock<dyn Fn()>,
         ) {
             let user_info = response.notification().request().content().userInfo();
-            let key = NSString::from_str(URL_KEY);
-            let value = user_info
-                .objectForKey(AsRef::<AnyObject>::as_ref(&*key))
-                .and_then(|object| object.downcast::<NSString>().ok())
-                .map(|url| url.to_string());
-            match click_url(value) {
-                Some(url) => {
+            let read = |name: &str| {
+                let key = NSString::from_str(name);
+                user_info
+                    .objectForKey(AsRef::<AnyObject>::as_ref(&*key))
+                    .and_then(|object| object.downcast::<NSString>().ok())
+                    .map(|value| value.to_string())
+            };
+            let opener = WINDOW_OPENER.get();
+            match click_target(read(PAGE_KEY), read(URL_KEY), opener.is_some()) {
+                Click::Window(page) => {
+                    eprintln!("prx-menubar: banner clicked — opening the PRX window on {page}");
+                    // Enqueued for the main thread (this may be any thread).
+                    if let Some(open) = opener {
+                        open(page);
+                    }
+                }
+                Click::Url(url) => {
                     eprintln!("prx-menubar: banner clicked — opening {url}");
                     // Resolves the repo's browser through the daemon on a
                     // background thread (same path as app-window links).
                     crate::browser::open_external(url);
                 }
-                None => eprintln!("prx-menubar: banner clicked (no PR link)"),
+                Click::Nothing => eprintln!("prx-menubar: banner clicked (no PR link)"),
             }
             completion_handler.call(());
         }
@@ -289,11 +362,20 @@ pub fn post(banner: &Banner) {
             sound,
         ))));
     }
-    if let Some(url) = &notice.url {
-        let key = NSString::from_str(URL_KEY);
-        let value = NSString::from_str(url);
+    let entries = notice.user_info();
+    if !entries.is_empty() {
+        let keys: Vec<Retained<NSString>> = entries
+            .iter()
+            .map(|(key, _)| NSString::from_str(key))
+            .collect();
+        let values: Vec<Retained<NSString>> = entries
+            .iter()
+            .map(|(_, value)| NSString::from_str(value))
+            .collect();
+        let key_refs: Vec<&NSString> = keys.iter().map(|key| &**key).collect();
+        let value_refs: Vec<&NSString> = values.iter().map(|value| &**value).collect();
         let info: Retained<NSDictionary<NSString, NSString>> =
-            NSDictionary::from_slices(&[&*key], &[&*value]);
+            NSDictionary::from_slices(key_refs.as_slice(), value_refs.as_slice());
         // SAFETY: an NSDictionary of NSString → NSString is a valid
         // property-list userInfo; the generic parameters are erased at
         // runtime, so viewing it as NSDictionary<AnyObject, AnyObject> is
@@ -333,7 +415,47 @@ mod tests {
             body: "review: 2 blocking issue(s) found".into(),
             sound: sound.map(Into::into),
             url: url.map(Into::into),
+            page: None,
         }
+    }
+
+    /// A banner with a window page carries it (and its URL) in `userInfo`;
+    /// the click opens the window when the app can, the URL otherwise.
+    #[test]
+    fn a_window_page_rides_in_user_info_and_wins_the_click() {
+        let url = "https://github.com/org/repo/pull/13";
+        let mut failed = banner("org/repo#13", Some(url), None);
+        failed.page = Some("pr:org/repo#13".into());
+        let notice = notice(&failed, 1);
+        assert_eq!(notice.page.as_deref(), Some("pr:org/repo#13"));
+        assert_eq!(
+            notice.user_info(),
+            [(URL_KEY, url), (PAGE_KEY, "pr:org/repo#13")]
+        );
+        let (page, link) = (notice.page.clone(), notice.url.clone());
+        assert_eq!(
+            click_target(page.clone(), link.clone(), true),
+            Click::Window("pr:org/repo#13".into())
+        );
+        assert_eq!(
+            click_target(page, link.clone(), false),
+            Click::Url(url.into())
+        );
+        // No page: the URL, as before; neither: nothing.
+        assert_eq!(click_target(None, link, true), Click::Url(url.into()));
+        assert_eq!(click_target(None, None, true), Click::Nothing);
+        assert_eq!(
+            click_target(Some("  ".into()), Some("file:///etc/passwd".into()), true),
+            Click::Nothing
+        );
+        assert_eq!(
+            click_target(Some("x".repeat(MAX_PAGE_CHARS + 1)), None, true),
+            Click::Nothing
+        );
+        // A banner without either has no userInfo at all.
+        assert!(super::notice(&banner("", None, None), 2)
+            .user_info()
+            .is_empty());
     }
 
     #[test]
